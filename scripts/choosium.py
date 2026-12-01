@@ -10,11 +10,16 @@ import json
 import os
 from pathlib import Path
 import re
+import select
 import shlex
 import shutil
+import signal
+import stat
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -30,8 +35,15 @@ LEGACY_DESKTOP_IDS = {"hyprchoosy.desktop", DESKTOP_ID}
 DEFAULT_BROWSER = "chromium.desktop"
 LEGACY_DEFAULT_BROWSER = "firefox"
 WEB_MIME_TYPES = ("x-scheme-handler/http", "x-scheme-handler/https", "text/html")
+DESKTOP_ID_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*\.desktop")
 MAX_CONFIG_BYTES = 1024 * 1024
 MAX_REQUEST_BYTES = 1024 * 1024
+MAX_PASTE_CHARS = 2048
+MAX_PASTE_BYTES = 4096
+CLIPBOARD_LIST_TIMEOUT = 0.5
+CLIPBOARD_READ_TIMEOUT = 1.0
+DEFAULT_CHANGE_BUDGET_SECONDS = 16.0
+DEFAULT_ROLLBACK_BUDGET_SECONDS = 8.0
 MAX_RULES = 100
 MAX_VALUES_PER_RULE = 100
 
@@ -101,7 +113,17 @@ FIREFOX_FAMILY_COMMANDS = {
     "zen",
     "zen-browser",
 }
-OPERATIONS = {"open", "status", "save", "clients", "client-options", "set-default", "set-direct-default", "preview"}
+OPERATIONS = {
+    "open",
+    "status",
+    "save",
+    "clients",
+    "client-options",
+    "clipboard-text",
+    "set-default",
+    "set-direct-default",
+    "preview",
+}
 USAGE = "Usage: choosium.py [--incognito] [url] | choosium.py <" + "|".join(sorted(OPERATIONS)) + ">"
 
 
@@ -109,6 +131,10 @@ class ChoosiumError(Exception):
     def __init__(self, code: str, message: str):
         super().__init__(message)
         self.code = code
+
+
+class _InterruptedBySignal(Exception):
+    pass
 
 
 def _xdg_home(variable: str, fallback: str) -> Path:
@@ -303,7 +329,13 @@ def parse_config(text: str) -> tuple[dict[str, Any], bool]:
 
 def _read_config_bytes(path: Path) -> bytes:
     try:
-        data = path.read_bytes()
+        with path.open("rb") as handle:
+            file_stat = os.fstat(handle.fileno())
+            if stat.S_ISREG(file_stat.st_mode) and file_stat.st_size > MAX_CONFIG_BYTES:
+                raise ChoosiumError("config-invalid", f"Config is larger than {MAX_CONFIG_BYTES} bytes")
+            data = handle.read(MAX_CONFIG_BYTES + 1)
+    except ChoosiumError:
+        raise
     except OSError as error:
         raise ChoosiumError("config-unreadable", f"Could not read {path}: {error}") from error
     if len(data) > MAX_CONFIG_BYTES:
@@ -597,27 +629,44 @@ def _run(command: list[str], *, timeout: float = 10) -> subprocess.CompletedProc
         raise ChoosiumError("command-failed", f"Could not run {command[0]}: {error}") from error
 
 
-def current_web_handlers() -> dict[str, str]:
+def _remaining_timeout(deadline: float | None, *, maximum: float = 10.0) -> float:
+    if deadline is None:
+        return maximum
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise ChoosiumError("default-timeout", "Timed out while updating the default browser")
+    return min(maximum, remaining)
+
+
+def current_web_handlers(*, deadline: float | None = None) -> dict[str, str]:
     handlers: dict[str, str] = {}
     for mime_type in WEB_MIME_TYPES:
-        result = _run(["xdg-mime", "query", "default", mime_type])
+        timeout = _remaining_timeout(deadline, maximum=10.0) if deadline is not None else 10
+        result = _run(["xdg-mime", "query", "default", mime_type], timeout=timeout)
         handlers[mime_type] = result.stdout.strip() if result.returncode == 0 else ""
     return handlers
 
 
-def current_default_desktop(handlers: dict[str, str] | None = None) -> str:
-    result = _run(["xdg-settings", "get", "default-web-browser"])
+def current_default_desktop(handlers: dict[str, str] | None = None, *, deadline: float | None = None) -> str:
+    timeout = _remaining_timeout(deadline, maximum=10.0) if deadline is not None else 10
+    result = _run(["xdg-settings", "get", "default-web-browser"], timeout=timeout)
     value = result.stdout.strip()
     if result.returncode == 0 and value:
         return value
-    values = handlers if handlers is not None else current_web_handlers()
+    values = handlers if handlers is not None else current_web_handlers(deadline=deadline)
     return values.get("x-scheme-handler/https", "")
 
 
-def desktop_is_default(desktop_id: str, handlers: dict[str, str] | None = None) -> bool:
-    result = _run(["xdg-settings", "check", "default-web-browser", desktop_id])
+def desktop_is_default(
+    desktop_id: str,
+    handlers: dict[str, str] | None = None,
+    *,
+    deadline: float | None = None,
+) -> bool:
+    timeout = _remaining_timeout(deadline, maximum=10.0) if deadline is not None else 10
+    result = _run(["xdg-settings", "check", "default-web-browser", desktop_id], timeout=timeout)
     setting_matches = result.returncode == 0 and result.stdout.strip().lower() == "yes"
-    values = handlers if handlers is not None else current_web_handlers()
+    values = handlers if handlers is not None else current_web_handlers(deadline=deadline)
     return setting_matches and all(values.get(mime_type) == desktop_id for mime_type in WEB_MIME_TYPES)
 
 
@@ -668,7 +717,7 @@ def ensure_desktop_entry() -> None:
     atomic_write(desktop_entry_path(), desktop_entry_content(helper_path), 0o644)
     updater = shutil.which("update-desktop-database")
     if updater:
-        _run([updater, str(desktop_entry_path().parent)])
+        _run([updater, str(desktop_entry_path().parent)], timeout=4.0)
 
 
 def refresh_desktop_entry() -> None:
@@ -686,15 +735,44 @@ def refresh_desktop_entry() -> None:
         pass
 
 
-def _set_desktop_web_overrides(desktop_id: str) -> None:
+def _snapshot_optional_file(path: Path) -> tuple[Path, str | None, int | None] | None:
+    if path.is_symlink():
+        return None
+    try:
+        content = path.read_text(encoding="utf-8")
+        mode = path.stat().st_mode & 0o777
+    except FileNotFoundError:
+        return (path, None, None)
+    except (OSError, UnicodeError):
+        return None
+    return (path, content, mode)
+
+
+def _restore_file_snapshot(snapshot: tuple[Path, str | None, int | None]) -> None:
+    path, content, mode = snapshot
+    if path.is_symlink():
+        return
+    try:
+        if content is None:
+            path.unlink(missing_ok=True)
+        else:
+            atomic_write(path, content, mode if mode is not None else 0o644)
+    except (OSError, ChoosiumError):
+        pass
+
+
+def _set_desktop_web_overrides(desktop_id: str) -> list[tuple[Path, str, int]]:
     # xdg-mime writes mimeapps.list, but desktop-specific lists take priority.
     # Update existing user overrides before xdg-settings, which otherwise fails
     # its own read-back check and restores the old association.
     config_home = _xdg_home("XDG_CONFIG_HOME", ".config")
+    planned: list[tuple[Path, str, str, int]] = []
     for desktop in dict.fromkeys(os.environ.get("XDG_CURRENT_DESKTOP", "").lower().split(":")):
         if not re.fullmatch(r"[a-z0-9][a-z0-9._-]*", desktop):
             continue
         path = config_home / f"{desktop}-mimeapps.list"
+        if path.is_symlink():
+            raise ChoosiumError("write-failed", f"Refusing to replace symlink: {path}")
         try:
             content = path.read_text(encoding="utf-8")
             mode = path.stat().st_mode & 0o777
@@ -714,27 +792,137 @@ def _set_desktop_web_overrides(desktop_id: str) -> None:
             lines.append(line)
         updated = "".join(lines)
         if updated != content:
+            planned.append((path, content, updated, mode))
+
+    modified: list[tuple[Path, str, int]] = []
+    try:
+        for path, original, updated, mode in planned:
             atomic_write(path, updated, mode)
+            modified.append((path, original, mode))
+    except Exception:
+        for path, original, mode in reversed(modified):
+            _restore_file_snapshot((path, original, mode))
+        raise
+    return modified
+
+
+def _rollback_default_desktop(
+    desktop_id: str,
+    override_snapshots: list[tuple[Path, str, int]],
+    mimeapps_snapshot: tuple[Path, str | None, int | None] | None,
+    previous_default: str,
+    previous_handlers: dict[str, str],
+    ran_xdg: bool,
+) -> None:
+    rollback_deadline = time.monotonic() + DEFAULT_ROLLBACK_BUDGET_SECONDS
+    for path, original, mode in reversed(override_snapshots):
+        _restore_file_snapshot((path, original, mode))
+
+    if ran_xdg:
+        if (
+            previous_default
+            and previous_default != desktop_id
+            and DESKTOP_ID_PATTERN.fullmatch(previous_default)
+        ):
+            remaining = rollback_deadline - time.monotonic()
+            if remaining > 0:
+                try:
+                    _run(
+                        ["xdg-settings", "set", "default-web-browser", previous_default],
+                        timeout=min(4.0, remaining),
+                    )
+                except ChoosiumError:
+                    pass
+        for mime_type in WEB_MIME_TYPES:
+            previous = previous_handlers.get(mime_type, "")
+            if not previous or not DESKTOP_ID_PATTERN.fullmatch(previous):
+                continue
+            remaining = rollback_deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            try:
+                _run(["xdg-mime", "default", previous, mime_type], timeout=min(4.0, remaining))
+            except ChoosiumError:
+                pass
+        if mimeapps_snapshot is not None:
+            _restore_file_snapshot(mimeapps_snapshot)
+        for path, original, mode in reversed(override_snapshots):
+            _restore_file_snapshot((path, original, mode))
 
 
 def set_default_desktop(desktop_id: str) -> None:
-    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*\.desktop", desktop_id):
+    if not DESKTOP_ID_PATTERN.fullmatch(desktop_id):
         raise ChoosiumError("browser-invalid", "Invalid desktop application ID")
-    _set_desktop_web_overrides(desktop_id)
-    result = _run(["xdg-settings", "set", "default-web-browser", desktop_id])
-    if result.returncode != 0:
-        detail = result.stderr.strip() or "xdg-settings rejected the change"
-        raise ChoosiumError("default-failed", detail)
-    for mime_type in WEB_MIME_TYPES:
-        result = _run(["xdg-mime", "default", desktop_id, mime_type])
+
+    install_sigterm = threading.current_thread() is threading.main_thread() and hasattr(signal, "SIGTERM")
+    previous_sigterm = None
+
+    def handle_sigterm(_signum: int, _frame: Any) -> None:
+        raise _InterruptedBySignal()
+
+    if install_sigterm:
+        previous_sigterm = signal.signal(signal.SIGTERM, handle_sigterm)
+
+    forward_deadline = time.monotonic() + DEFAULT_CHANGE_BUDGET_SECONDS
+    mimeapps_snapshot = _snapshot_optional_file(_xdg_home("XDG_CONFIG_HOME", ".config") / "mimeapps.list")
+    override_snapshots: list[tuple[Path, str, int]] = []
+    previous_handlers: dict[str, str] = {}
+    previous_default = ""
+    ran_xdg = False
+    try:
+        try:
+            previous_handlers = current_web_handlers(deadline=forward_deadline)
+            previous_default = current_default_desktop(previous_handlers, deadline=forward_deadline)
+        except ChoosiumError as error:
+            if error.code == "default-timeout":
+                raise
+            previous_handlers = {}
+            previous_default = ""
+
+        _remaining_timeout(forward_deadline, maximum=4.0)
+        snapshots = _set_desktop_web_overrides(desktop_id)
+        if isinstance(snapshots, list):
+            override_snapshots = snapshots
+
+        ran_xdg = True
+        result = _run(
+            ["xdg-settings", "set", "default-web-browser", desktop_id],
+            timeout=_remaining_timeout(forward_deadline, maximum=10.0),
+        )
         if result.returncode != 0:
-            detail = result.stderr.strip() or f"Could not update {mime_type}"
+            detail = result.stderr.strip() or "xdg-settings rejected the change"
             raise ChoosiumError("default-failed", detail)
-    handlers = current_web_handlers()
-    if not desktop_is_default(desktop_id, handlers):
-        mismatched = [mime_type for mime_type in WEB_MIME_TYPES if handlers.get(mime_type) != desktop_id]
-        detail = ", ".join(mismatched) if mismatched else "default-web-browser"
-        raise ChoosiumError("default-failed", f"The desktop did not keep the selected browser for: {detail}")
+        for mime_type in WEB_MIME_TYPES:
+            result = _run(
+                ["xdg-mime", "default", desktop_id, mime_type],
+                timeout=_remaining_timeout(forward_deadline, maximum=10.0),
+            )
+            if result.returncode != 0:
+                detail = result.stderr.strip() or f"Could not update {mime_type}"
+                raise ChoosiumError("default-failed", detail)
+        handlers = current_web_handlers(deadline=forward_deadline)
+        if not desktop_is_default(desktop_id, handlers, deadline=forward_deadline):
+            mismatched = [mime_type for mime_type in WEB_MIME_TYPES if handlers.get(mime_type) != desktop_id]
+            detail = ", ".join(mismatched) if mismatched else "default-web-browser"
+            raise ChoosiumError("default-failed", f"The desktop did not keep the selected browser for: {detail}")
+    except (ChoosiumError, _InterruptedBySignal) as error:
+        if override_snapshots or ran_xdg:
+            if install_sigterm:
+                signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            _rollback_default_desktop(
+                desktop_id,
+                override_snapshots,
+                mimeapps_snapshot,
+                previous_default,
+                previous_handlers,
+                ran_xdg,
+            )
+        if isinstance(error, _InterruptedBySignal):
+            raise ChoosiumError("helper-timeout", "Default browser change was interrupted.") from error
+        raise
+    finally:
+        if install_sigterm and previous_sigterm is not None:
+            signal.signal(signal.SIGTERM, previous_sigterm)
 
 
 def _display_name(desktop_id: str, browsers: list[dict[str, Any]]) -> str:
@@ -1105,6 +1293,136 @@ def _fallback_is_available(config: dict[str, Any], browsers: list[dict[str, Any]
         raise ChoosiumError("browser-unavailable", "Choose an installed fallback browser first")
 
 
+def _choose_clipboard_mime_type(offered: list[str]) -> str:
+    cleaned = [item.strip() for item in offered if item.strip()]
+    by_lower = {item.lower(): item for item in cleaned}
+    for preferred in ("text/plain;charset=utf-8", "text/plain"):
+        if preferred in by_lower:
+            return by_lower[preferred]
+    for item in cleaned:
+        if item.lower().startswith("text/plain;"):
+            return item
+    for fallback in ("utf8_string", "string"):
+        if fallback in by_lower:
+            return by_lower[fallback]
+    return ""
+
+
+def _sanitize_pasted_text(text: str, max_chars: int) -> str:
+    cleaned = re.sub(r"[\r\n\t]+", " ", text)
+    cleaned = re.sub(r"[\x00-\x1f\x7f]", "", cleaned)
+    return cleaned[:max_chars]
+
+
+def _read_bounded_stdout(process: subprocess.Popen[bytes], max_bytes: int, deadline: float) -> bytes:
+    stdout = process.stdout
+    if stdout is None:
+        return b""
+    chunks: list[bytes] = []
+    total = 0
+    fd = stdout.fileno()
+    while total < max_bytes:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        ready, _, _ = select.select([fd], [], [], remaining)
+        if not ready:
+            break
+        chunk = os.read(fd, min(4096, max_bytes - total))
+        if not chunk:
+            break
+        chunks.append(chunk)
+        total += len(chunk)
+    return b"".join(chunks)
+
+
+def read_clipboard_text(
+    *,
+    max_chars: int = MAX_PASTE_CHARS,
+    primary: bool = False,
+    timeout: float = CLIPBOARD_READ_TIMEOUT,
+) -> str:
+    limit = max(0, min(int(max_chars), MAX_PASTE_CHARS))
+    if limit == 0 or timeout <= 0:
+        return ""
+    wl_paste = shutil.which("wl-paste")
+    if not wl_paste:
+        return ""
+
+    deadline = time.monotonic() + timeout
+    list_command = [wl_paste, "--list-types"] + (["--primary"] if primary else [])
+    try:
+        listed = _run(list_command, timeout=min(CLIPBOARD_LIST_TIMEOUT, timeout))
+    except ChoosiumError:
+        return ""
+    if listed.returncode != 0:
+        return ""
+
+    mime_type = _choose_clipboard_mime_type(listed.stdout.splitlines())
+    if not mime_type:
+        return ""
+
+    if deadline - time.monotonic() <= 0:
+        return ""
+
+    max_bytes = min(MAX_PASTE_BYTES, max(1, limit * 4))
+    read_command = [wl_paste, "--no-newline", "--type", mime_type] + (["--primary"] if primary else [])
+    try:
+        process = subprocess.Popen(
+            read_command,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            env=_clean_environment(),
+        )
+    except OSError:
+        return ""
+
+    try:
+        raw = _read_bounded_stdout(process, max_bytes, deadline)
+    finally:
+        if process.stdout is not None:
+            try:
+                process.stdout.close()
+            except OSError:
+                pass
+        if process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=0.2)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                try:
+                    process.wait(timeout=0.2)
+                except subprocess.TimeoutExpired:
+                    pass
+        else:
+            try:
+                process.wait(timeout=0.2)
+            except subprocess.TimeoutExpired:
+                pass
+
+    return _sanitize_pasted_text(raw.decode("utf-8", errors="ignore"), limit)
+
+
+def _parse_clipboard_arguments(arguments: list[str]) -> tuple[int, bool]:
+    max_chars = MAX_PASTE_CHARS
+    primary = False
+    index = 0
+    while index < len(arguments):
+        argument = arguments[index]
+        if argument == "--primary":
+            primary = True
+        elif argument == "--max-chars" and index + 1 < len(arguments):
+            index += 1
+            try:
+                max_chars = int(arguments[index])
+            except ValueError:
+                max_chars = MAX_PASTE_CHARS
+        index += 1
+    return max(0, min(max_chars, MAX_PASTE_CHARS)), primary
+
+
 def _read_request() -> dict[str, Any]:
     line = sys.stdin.buffer.readline(MAX_REQUEST_BYTES + 1)
     if len(line) > MAX_REQUEST_BYTES:
@@ -1232,6 +1550,10 @@ def main(argv: list[str] | None = None) -> int:
         except ChoosiumError as error:
             print(f"choosium: {error}", file=sys.stderr)
             return 1
+    if operation == "clipboard-text":
+        max_chars, primary = _parse_clipboard_arguments(arguments[1:])
+        _emit({"ok": True, "text": read_clipboard_text(max_chars=max_chars, primary=primary)})
+        return 0
 
     try:
         payload = _read_request()

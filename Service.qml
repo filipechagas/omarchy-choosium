@@ -80,6 +80,11 @@ Item {
     refresh("service:status")
   }
 
+  function timeoutForOperation(operation) {
+    if (operation === "set-default" || operation === "set-direct-default") return 30000
+    return 15000
+  }
+
   function startNext() {
     if (activeJob || helperProc.running || pendingJobs.length === 0) return
     if (helperPath === "") {
@@ -94,7 +99,9 @@ Item {
     operationError = ""
     helperStarted = false
     helperTimedOut = false
+    helperKillTimer.stop()
     helperProc.command = ["python3", helperPath, activeJob.operation]
+    helperTimeout.interval = timeoutForOperation(activeJob.operation)
     helperTimeout.restart()
     helperProc.running = true
   }
@@ -132,11 +139,19 @@ Item {
     var job = activeJob
     if (!job) return
     helperTimeout.stop()
+    helperKillTimer.stop()
 
     var result = null
     var raw = String(operationOutput || "").trim()
     if (helperTimedOut) {
       result = { ok: false, code: "helper-timeout", error: "Choosium's helper timed out." }
+      if (raw !== "") {
+        try {
+          var parsed = JSON.parse(raw)
+          if (parsed && parsed.state) result.state = parsed.state
+        } catch (error) {
+        }
+      }
     } else if (raw !== "") {
       try {
         result = JSON.parse(raw)
@@ -176,6 +191,20 @@ Item {
       if (!root.activeJob) return
       root.helperTimedOut = true
       root.operationError = "Choosium's helper timed out."
+      if (helperProc.running) {
+        helperProc.signal(15)
+        helperKillTimer.restart()
+      } else {
+        root.finishActive(1)
+      }
+    }
+  }
+
+  Timer {
+    id: helperKillTimer
+    interval: 9000
+    onTriggered: {
+      if (!root.activeJob) return
       if (helperProc.running) helperProc.signal(9)
       else root.finishActive(1)
     }
@@ -211,6 +240,7 @@ Item {
 
     onExited: function(exitCode, exitStatus) {
       helperTimeout.stop()
+      helperKillTimer.stop()
       Qt.callLater(function() { root.finishActive(exitCode) })
     }
   }

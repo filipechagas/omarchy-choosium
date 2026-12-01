@@ -132,6 +132,42 @@ url = ["github.com"]
                 with self.assertRaisesRegex(choosium.ChoosiumError, "changed outside"):
                     choosium.save_config(config, new_revision)
 
+    def test_read_config_bytes_rejects_oversized_regular_file_before_reading(self):
+        with tempfile.TemporaryDirectory() as directory:
+            oversized = Path(directory) / "config.toml"
+            with oversized.open("wb") as handle:
+                handle.truncate(choosium.MAX_CONFIG_BYTES + 4096)
+
+            with self.assertRaisesRegex(choosium.ChoosiumError, "larger than"):
+                choosium._read_config_bytes(oversized)
+
+    def test_read_config_bytes_caps_read_to_limit_plus_one(self):
+        read_sizes: list[int] = []
+
+        class FakeHandle:
+            def fileno(self) -> int:
+                return 0
+
+            def read(self, size: int = -1) -> bytes:
+                read_sizes.append(size)
+                return b"x" * size
+
+            def __enter__(self) -> FakeHandle:
+                return self
+
+            def __exit__(self, *_args) -> None:
+                return None
+
+        fake_stat = mock.Mock(st_mode=0)
+        with (
+            mock.patch.object(Path, "open", return_value=FakeHandle()),
+            mock.patch.object(choosium.os, "fstat", return_value=fake_stat),
+            self.assertRaisesRegex(choosium.ChoosiumError, "larger than"),
+        ):
+            choosium._read_config_bytes(Path("/tmp/non-regular-config"))
+
+        self.assertEqual(read_sizes, [choosium.MAX_CONFIG_BYTES + 1])
+
 
 class RoutingTests(unittest.TestCase):
     def setUp(self):
@@ -839,6 +875,221 @@ class DesktopIntegrationTests(unittest.TestCase):
         with mock.patch.object(choosium, "_run", return_value=completed):
             self.assertFalse(choosium.desktop_is_default(choosium.DESKTOP_ID, handlers))
 
+    def test_set_default_rolls_back_overrides_and_associations_on_partial_failure(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config_home = Path(directory)
+            override = config_home / "hyprland-mimeapps.list"
+            original_override = (
+                "[Default Applications]\n"
+                "x-scheme-handler/http=firefox.desktop\n"
+                "x-scheme-handler/https=firefox.desktop\n"
+            )
+            override.write_text(original_override, encoding="utf-8")
+            override.chmod(0o640)
+            mimeapps = config_home / "mimeapps.list"
+            original_mimeapps = (
+                "[Default Applications]\n"
+                "x-scheme-handler/http=firefox.desktop\n"
+                "x-scheme-handler/https=firefox.desktop\n"
+                "text/html=chromium.desktop\n"
+            )
+            mimeapps.write_text(original_mimeapps, encoding="utf-8")
+
+            calls: list[list[str]] = []
+
+            def run_result(command, **_kwargs):
+                calls.append(command)
+                if command[:3] == ["xdg-mime", "query", "default"]:
+                    mime_type = command[3]
+                    handler = "chromium.desktop" if mime_type == "text/html" else "firefox.desktop"
+                    return mock.Mock(returncode=0, stdout=handler + "\n", stderr="")
+                if command[:3] == ["xdg-settings", "get", "default-web-browser"]:
+                    return mock.Mock(returncode=0, stdout="firefox.desktop\n", stderr="")
+                if command == ["xdg-mime", "default", choosium.DESKTOP_ID, "x-scheme-handler/https"]:
+                    return mock.Mock(returncode=1, stdout="", stderr="write failed")
+                return mock.Mock(returncode=0, stdout="", stderr="")
+
+            with (
+                mock.patch.dict(
+                    os.environ,
+                    {"XDG_CONFIG_HOME": directory, "XDG_CURRENT_DESKTOP": "Hyprland"},
+                    clear=False,
+                ),
+                mock.patch.object(choosium, "_run", side_effect=run_result),
+            ):
+                with self.assertRaisesRegex(choosium.ChoosiumError, "write failed"):
+                    choosium.set_default_desktop(choosium.DESKTOP_ID)
+
+            self.assertEqual(override.read_text(encoding="utf-8"), original_override)
+            self.assertEqual(override.stat().st_mode & 0o777, 0o640)
+            self.assertEqual(mimeapps.read_text(encoding="utf-8"), original_mimeapps)
+            self.assertIn(["xdg-settings", "set", "default-web-browser", "firefox.desktop"], calls)
+            self.assertIn(["xdg-mime", "default", "firefox.desktop", "x-scheme-handler/http"], calls)
+            self.assertIn(["xdg-mime", "default", "chromium.desktop", "text/html"], calls)
+
+    def test_set_default_rolls_back_when_verification_fails(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config_home = Path(directory)
+            override = config_home / "hyprland-mimeapps.list"
+            original_override = "[Default Applications]\nx-scheme-handler/https=firefox.desktop\n"
+            override.write_text(original_override, encoding="utf-8")
+
+            calls: list[list[str]] = []
+
+            def run_result(command, **_kwargs):
+                calls.append(command)
+                if command[:3] == ["xdg-mime", "query", "default"]:
+                    return mock.Mock(returncode=0, stdout="firefox.desktop\n", stderr="")
+                if command[:3] == ["xdg-settings", "get", "default-web-browser"]:
+                    return mock.Mock(returncode=0, stdout="firefox.desktop\n", stderr="")
+                if command[:2] == ["xdg-settings", "check"]:
+                    return mock.Mock(returncode=0, stdout="no\n", stderr="")
+                return mock.Mock(returncode=0, stdout="", stderr="")
+
+            with (
+                mock.patch.dict(
+                    os.environ,
+                    {"XDG_CONFIG_HOME": directory, "XDG_CURRENT_DESKTOP": "Hyprland"},
+                    clear=False,
+                ),
+                mock.patch.object(choosium, "_run", side_effect=run_result),
+            ):
+                with self.assertRaisesRegex(choosium.ChoosiumError, "did not keep"):
+                    choosium.set_default_desktop(choosium.DESKTOP_ID)
+
+            self.assertEqual(override.read_text(encoding="utf-8"), original_override)
+            self.assertIn(["xdg-settings", "set", "default-web-browser", "firefox.desktop"], calls)
+
+    def test_set_default_rolls_back_when_forward_deadline_expires(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config_home = Path(directory)
+            override = config_home / "hyprland-mimeapps.list"
+            original_override = "[Default Applications]\nx-scheme-handler/http=firefox.desktop\n"
+            override.write_text(original_override, encoding="utf-8")
+
+            calls: list[list[str]] = []
+            clock = [100.0]
+
+            def monotonic() -> float:
+                return clock[0]
+
+            def run_result(command, **_kwargs):
+                calls.append(command)
+                if command[:3] == ["xdg-mime", "query", "default"]:
+                    return mock.Mock(returncode=0, stdout="firefox.desktop\n", stderr="")
+                if command[:3] == ["xdg-settings", "get", "default-web-browser"]:
+                    return mock.Mock(returncode=0, stdout="firefox.desktop\n", stderr="")
+                if command == ["xdg-settings", "set", "default-web-browser", choosium.DESKTOP_ID]:
+                    clock[0] += choosium.DEFAULT_CHANGE_BUDGET_SECONDS + 1.0
+                return mock.Mock(returncode=0, stdout="", stderr="")
+
+            with (
+                mock.patch.dict(
+                    os.environ,
+                    {"XDG_CONFIG_HOME": directory, "XDG_CURRENT_DESKTOP": "Hyprland"},
+                    clear=False,
+                ),
+                mock.patch.object(choosium.time, "monotonic", side_effect=monotonic),
+                mock.patch.object(choosium, "_run", side_effect=run_result),
+            ):
+                with self.assertRaisesRegex(choosium.ChoosiumError, "Timed out"):
+                    choosium.set_default_desktop(choosium.DESKTOP_ID)
+
+            self.assertEqual(override.read_text(encoding="utf-8"), original_override)
+            self.assertIn(["xdg-settings", "set", "default-web-browser", "firefox.desktop"], calls)
+
+    def test_desktop_overrides_roll_back_earlier_files_on_later_write_error(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            original = "[Default Applications]\nx-scheme-handler/http=other.desktop\n"
+            first = root / "hyprland-mimeapps.list"
+            second = root / "custom-mimeapps.list"
+            first.write_text(original, encoding="utf-8")
+            second.write_text(original, encoding="utf-8")
+
+            real_atomic_write = choosium.atomic_write
+            writes = 0
+
+            def flaky_write(path: Path, data: str, mode: int) -> None:
+                nonlocal writes
+                writes += 1
+                if path == second and writes == 2:
+                    raise choosium.ChoosiumError("write-failed", "disk full")
+                real_atomic_write(path, data, mode)
+
+            with (
+                mock.patch.dict(
+                    os.environ,
+                    {"XDG_CONFIG_HOME": directory, "XDG_CURRENT_DESKTOP": "Hyprland:Custom"},
+                    clear=False,
+                ),
+                mock.patch.object(choosium, "atomic_write", side_effect=flaky_write),
+            ):
+                with self.assertRaisesRegex(choosium.ChoosiumError, "disk full"):
+                    choosium._set_desktop_web_overrides(choosium.DESKTOP_ID)
+
+            self.assertEqual(first.read_text(encoding="utf-8"), original)
+            self.assertEqual(second.read_text(encoding="utf-8"), original)
+
+
+class ClipboardTests(unittest.TestCase):
+    def test_clipboard_paste_checks_formats_only_and_skips_non_text(self):
+        with (
+            mock.patch.object(choosium.shutil, "which", return_value="/usr/bin/wl-paste"),
+            mock.patch.object(
+                choosium,
+                "_run",
+                return_value=mock.Mock(returncode=0, stdout="image/png\napplication/octet-stream\n", stderr=""),
+            ) as run,
+            mock.patch.object(choosium.subprocess, "Popen") as popen,
+        ):
+            self.assertEqual(choosium.read_clipboard_text(max_chars=64), "")
+
+        run.assert_called_once()
+        self.assertIn("--list-types", run.call_args.args[0])
+        popen.assert_not_called()
+
+    def test_clipboard_paste_bounds_oversized_stream_and_sanitizes_to_single_line(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fake = Path(directory) / "wl-paste"
+            fake.write_text(
+                "#!/usr/bin/env python3\n"
+                "import sys\n"
+                "if '--list-types' in sys.argv:\n"
+                "    print('text/plain;charset=utf-8')\n"
+                "    raise SystemExit(0)\n"
+                "sys.stdout.buffer.write(b'github.com\\n\\x07sub.example.com ' + b'a' * 100000)\n"
+                "sys.stdout.buffer.flush()\n",
+                encoding="utf-8",
+            )
+            fake.chmod(0o755)
+            with mock.patch.object(choosium.shutil, "which", return_value=str(fake)):
+                text = choosium.read_clipboard_text(max_chars=26, timeout=1.0)
+
+        self.assertEqual(text, "github.com sub.example.com")
+        self.assertLessEqual(len(text), 26)
+
+    def test_clipboard_paste_times_out_on_stalled_source(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fake = Path(directory) / "wl-paste"
+            fake.write_text(
+                "#!/usr/bin/env python3\n"
+                "import sys, time\n"
+                "if '--list-types' in sys.argv:\n"
+                "    print('text/plain')\n"
+                "    raise SystemExit(0)\n"
+                "time.sleep(10)\n",
+                encoding="utf-8",
+            )
+            fake.chmod(0o755)
+            started = choosium.time.monotonic()
+            with mock.patch.object(choosium.shutil, "which", return_value=str(fake)):
+                text = choosium.read_clipboard_text(max_chars=64, timeout=0.25)
+            elapsed = choosium.time.monotonic() - started
+
+        self.assertEqual(text, "")
+        self.assertLess(elapsed, 1.5)
+
 
 class QmlContractTests(unittest.TestCase):
     def test_panel_keeps_per_monitor_requests_and_editor_revisions_distinct(self):
@@ -863,9 +1114,24 @@ class QmlContractTests(unittest.TestCase):
         self.assertNotIn("useFallbackDirectly", panel)
         self.assertNotIn('requestOperation("set-direct-default"', panel)
 
+    def test_panel_unloads_editor_when_hidden_and_uses_format_only_bounded_paste_inputs(self):
+        panel = (SCRIPT.parents[1] / "Panel.qml").read_text(encoding="utf-8")
 
-if __name__ == "__main__":
-    unittest.main()
+        self.assertIn("content: FocusScope", panel)
+        self.assertIn('active: root.opened && root.page === "editor"', panel)
+        self.assertIn("textFormat: TextEdit.PlainText", panel)
+        self.assertIn('"clipboard-text"', panel)
+        self.assertNotIn("Ui.TextField", panel)
+        self.assertNotIn("QQC.TextField", panel)
+        self.assertNotIn("Ui.MultiSelect", panel)
+
+    def test_service_uses_rollback_safe_deadline_and_sigterm_before_sigkill(self):
+        service = (SCRIPT.parents[1] / "Service.qml").read_text(encoding="utf-8")
+
+        self.assertIn("function timeoutForOperation(operation)", service)
+        self.assertIn("helperProc.signal(15)", service)
+        self.assertIn("helperKillTimer", service)
+        self.assertIn("helperProc.signal(9)", service)
 
 
 class BrowserInvocationTests(unittest.TestCase):
@@ -923,3 +1189,7 @@ class BrowserInvocationTests(unittest.TestCase):
             choosium.main(["status"])
 
         handle.assert_called_once_with("status", {})
+
+
+if __name__ == "__main__":
+    unittest.main()

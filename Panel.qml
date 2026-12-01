@@ -2,6 +2,8 @@ pragma ComponentBehavior: Bound
 
 import QtQuick
 import QtQuick.Controls as QQC
+import QtQuick.Window
+import Quickshell.Io
 import qs.Commons as C
 import qs.Ui as Ui
 import "Model.js" as Model
@@ -32,7 +34,13 @@ Ui.Panel {
   property string editorBrowser: ""
   property var editorClients: []
   property var editorDomains: []
+  property string editorClientDraft: ""
+  property string editorDomainDraft: ""
+  property string pendingEditorFocus: ""
   property int deleteIndex: -1
+
+  readonly property var panelView: popup.loadedContent
+  readonly property var editorView: panelView ? panelView.editorItem : null
 
   readonly property string instanceKey: Date.now().toString(36)
     + "-" + Math.floor(Math.random() * 0x1000000).toString(36)
@@ -58,24 +66,29 @@ Ui.Panel {
     statusText = String(message || "")
     statusKind = String(kind || "info")
     if (statusText !== "" && opened)
-      Qt.callLater(function() { root.reveal(statusSurface) })
+      Qt.callLater(function() {
+        if (root.panelView && root.panelView.statusSurface)
+          root.reveal(root.panelView.statusSurface)
+      })
   }
 
   function resetScroll() {
-    if (panelScroll) panelScroll.contentY = 0
+    if (panelView && panelView.panelScroll) panelView.panelScroll.contentY = 0
   }
 
   function reveal(item) {
-    if (!item || !panelScroll || panelScroll.height <= 0) return
-    var point = item.mapToItem(contentColumn, 0, 0)
+    var scroll = panelView ? panelView.panelScroll : null
+    var column = panelView ? panelView.contentColumn : null
+    if (!item || !scroll || !column || scroll.height <= 0) return
+    var point = item.mapToItem(column, 0, 0)
     var top = point.y
     var bottom = top + item.height
-    if (top < panelScroll.contentY)
-      panelScroll.contentY = Math.max(0, top)
-    else if (bottom > panelScroll.contentY + panelScroll.height)
-      panelScroll.contentY = Math.min(
-        Math.max(0, panelScroll.contentHeight - panelScroll.height),
-        bottom - panelScroll.height)
+    if (top < scroll.contentY)
+      scroll.contentY = Math.max(0, top)
+    else if (bottom > scroll.contentY + scroll.height)
+      scroll.contentY = Math.min(
+        Math.max(0, scroll.contentHeight - scroll.height),
+        bottom - scroll.height)
   }
 
   function syncFromService() {
@@ -119,6 +132,16 @@ Ui.Panel {
     persist(selected, rules, "fallback")
   }
 
+  function focusRuleName() {
+    pendingEditorFocus = "ruleName"
+    Qt.callLater(function() {
+      if (root.page === "editor" && root.editorView && root.editorView.ruleNameField) {
+        root.pendingEditorFocus = ""
+        root.editorView.ruleNameField.forceActiveFocus()
+      }
+    })
+  }
+
   function beginAdd() {
     editingIndex = -1
     editorRevision = service ? String(service.revision || "") : ""
@@ -126,10 +149,12 @@ Ui.Panel {
     editorBrowser = fallbackBrowser
     editorClients = []
     editorDomains = []
+    editorClientDraft = ""
+    editorDomainDraft = ""
     setStatus("")
     page = "editor"
     resetScroll()
-    Qt.callLater(function() { ruleNameField.forceActiveFocus() })
+    focusRuleName()
   }
 
   function beginEdit(index) {
@@ -141,35 +166,46 @@ Ui.Panel {
     editorBrowser = String(rule.browser || fallbackBrowser)
     editorClients = Model.uniqueStrings(rule.clients)
     editorDomains = Model.uniqueStrings(rule.url)
+    editorClientDraft = ""
+    editorDomainDraft = ""
     setStatus("")
     page = "editor"
     resetScroll()
-    Qt.callLater(function() { ruleNameField.forceActiveFocus() })
+    focusRuleName()
   }
 
   function leaveEditor() {
+    pendingEditorFocus = ""
+    editorClientDraft = ""
+    editorDomainDraft = ""
     page = "dashboard"
     setStatus("")
     resetScroll()
   }
 
   function addManualClient() {
-    var value = clientField.text.trim()
+    var field = editorView ? editorView.clientField : null
+    var raw = field ? field.text : editorClientDraft
+    var value = String(raw || "").trim()
     if (!value) return
     editorClients = Model.addUnique(editorClients, value)
     if (!editorName) editorName = Model.titleFromClient(value)
-    clientField.text = ""
+    editorClientDraft = ""
+    if (field) field.text = ""
   }
 
   function addDomain() {
-    var value = Model.cleanDomain(domainField.text)
+    var field = editorView ? editorView.domainField : null
+    var raw = field ? field.text : editorDomainDraft
+    var value = Model.cleanDomain(raw)
     if (!value) {
       setStatus("Enter a website such as github.com.", "error")
-      domainField.forceActiveFocus()
+      if (field) field.forceActiveFocus()
       return
     }
     editorDomains = Model.addUnique(editorDomains, value)
-    domainField.text = ""
+    editorDomainDraft = ""
+    if (field) field.text = ""
     setStatus("")
   }
 
@@ -201,13 +237,15 @@ Ui.Panel {
   function askDelete(index) {
     if (busy || index < 0 || index >= rules.length) return
     deleteIndex = index
-    deleteDialog.message = "Delete the route '" + String(rules[index].name || "") + "'?"
-    deleteDialog.opened = true
-    panelFocus.forceActiveFocus()
+    var view = popup.ensureContent()
+    if (!view || !view.deleteDialog) return
+    view.deleteDialog.message = "Delete the route '" + String(rules[index].name || "") + "'?"
+    view.deleteDialog.opened = true
+    view.forceActiveFocus()
   }
 
   function confirmDelete() {
-    deleteDialog.opened = false
+    if (panelView && panelView.deleteDialog) panelView.deleteDialog.opened = false
     if (deleteIndex < 0) return
     persist(fallbackBrowser, Model.removeRule(rules, deleteIndex), "delete")
     deleteIndex = -1
@@ -224,7 +262,7 @@ Ui.Panel {
   }
 
   function close() {
-    deleteDialog.opened = false
+    if (panelView && panelView.deleteDialog) panelView.deleteDialog.opened = false
     controller.hide()
   }
 
@@ -277,15 +315,17 @@ Ui.Panel {
   }
 
   onEditorNameChanged: {
-    if (ruleNameField && ruleNameField.text !== editorName)
-      ruleNameField.text = editorName
+    var field = editorView ? editorView.ruleNameField : null
+    if (field && field.text !== editorName)
+      field.text = editorName
   }
 
   onEditorClientsChanged: {
-    if (!clientPicker) return
-    var current = JSON.stringify(clientPicker.values || [])
+    var picker = editorView ? editorView.clientPicker : null
+    if (!picker) return
+    var current = JSON.stringify(picker.values || [])
     var next = JSON.stringify(editorClients || [])
-    if (current !== next) clientPicker.values = Model.uniqueStrings(editorClients)
+    if (current !== next) picker.values = Model.uniqueStrings(editorClients)
   }
 
   Connections {
@@ -309,14 +349,23 @@ Ui.Panel {
     bar: root.bar
     open: root.opened
     centerOnBar: true
-    focusTarget: panelFocus
+    focusTarget: popup.loadedContent
     contentWidth: popup.fittedContentWidth(C.Style.space(620))
-    contentHeight: popup.fittedContentHeight(contentColumn.implicitHeight, C.Style.space(760))
+    contentHeight: popup.fittedContentHeight(popup.loadedContentHeight, C.Style.space(760))
 
-    FocusScope {
+    content: FocusScope {
       id: panelFocus
       anchors.fill: parent
       focus: true
+
+      property real lastOpenHeight: C.Style.space(320)
+      implicitHeight: root.opened ? contentColumn.implicitHeight : lastOpenHeight
+
+      readonly property alias panelScroll: panelScroll
+      readonly property alias contentColumn: contentColumn
+      readonly property alias statusSurface: statusSurface
+      readonly property alias deleteDialog: deleteDialog
+      readonly property var editorItem: editorLoader.item
 
       Keys.priority: deleteDialog.opened ? Keys.BeforeItem : Keys.AfterItem
       Keys.onPressed: function(event) {
@@ -347,6 +396,9 @@ Ui.Panel {
           id: contentColumn
           width: panelScroll.width
           spacing: C.Style.spacing.panelGap
+          onImplicitHeightChanged: {
+            if (root.opened && implicitHeight > 0) panelFocus.lastOpenHeight = implicitHeight
+          }
 
           Row {
             id: headerRow
@@ -720,327 +772,19 @@ Ui.Panel {
             }
           }
 
-          Column {
-            id: editor
-            visible: root.page === "editor"
+          Loader {
+            id: editorLoader
+            active: root.opened && root.page === "editor"
+            visible: active
             width: parent.width
-            spacing: C.Style.spacing.panelGap
-
-            Item {
-              width: parent.width
-              height: Math.max(backButton.implicitHeight, editorHeading.implicitHeight)
-
-              Ui.Button {
-                id: backButton
-                anchors.left: parent.left
-                anchors.verticalCenter: parent.verticalCenter
-                text: "Back"
-                iconText: "\uf060"
-                bordered: true
-                focusable: true
-                enabled: !root.busy
-                foreground: root.foreground
-                fontFamily: root.fontFamily
-                onClicked: root.leaveEditor()
-              }
-
-              Column {
-                id: editorHeading
-                anchors.left: backButton.right
-                anchors.leftMargin: C.Style.space(14)
-                anchors.right: parent.right
-                anchors.verticalCenter: parent.verticalCenter
-                spacing: C.Style.spacing.xs
-
-                Text {
-                  width: parent.width
-                  text: root.editingIndex < 0 ? "NEW ROUTE" : "EDIT ROUTE"
-                  color: root.foreground
-                  font.family: root.fontFamily
-                  font.pixelSize: C.Style.font.subtitle
-                  font.bold: true
-                  font.letterSpacing: 0.9
-                }
-
-                Text {
-                  width: parent.width
-                  text: "Choose what should match, then where its links should open."
-                  color: root.muted
-                  font.family: root.fontFamily
-                  font.pixelSize: C.Style.font.caption
-                  elide: Text.ElideRight
-                }
-              }
-            }
-
-            Column {
-              width: parent.width
-              spacing: C.Style.space(8)
-
-              Text {
-                text: "ROUTE NAME"
-                color: root.muted
-                font.family: root.fontFamily
-                font.pixelSize: C.Style.font.caption
-                font.bold: true
-                font.letterSpacing: 0.8
-              }
-
-              Ui.TextField {
-                id: ruleNameField
-                width: parent.width
-                enabled: !root.busy
-                text: root.editorName
-                placeholderText: "Work links"
-                maximumLength: 80
-                foreground: root.foreground
-                accent: root.accent
-                font.family: root.fontFamily
-                onTextEdited: root.editorName = text
-                onActiveFocusChanged: if (activeFocus) root.reveal(this)
-              }
-            }
-
-            BrowserChoices {
-              width: parent.width
-              enabled: !root.busy
-              label: "OPEN IN"
-              value: root.editorBrowser
-              options: root.browsers
-              onChanged: function(value) { root.editorBrowser = value }
-            }
-
-            Ui.PanelSeparator {
-              width: parent.width
-              foreground: root.foreground
-            }
-
-            Column {
-              width: parent.width
-              spacing: C.Style.space(8)
-
-              Text {
-                text: "SOURCE APPS"
-                color: root.foreground
-                font.family: root.fontFamily
-                font.pixelSize: C.Style.font.subtitle
-                font.bold: true
-                font.letterSpacing: 0.8
-              }
-
-              Text {
-                width: parent.width
-                text: "Open the picker to see windows reported by hyprctl right now. Select one or several app classes."
-                color: root.muted
-                font.family: root.fontFamily
-                font.pixelSize: C.Style.font.bodySmall
-                wrapMode: Text.WordWrap
-              }
-
-              Ui.MultiSelect {
-                id: clientPicker
-                width: parent.width
-                enabled: !root.busy
-                showLabel: false
-                values: root.editorClients
-                options: Model.optionsForValues(root.editorClients)
-                optionsCommand: root.helperPath !== ""
-                  ? ["python3", root.helperPath, "client-options"]
-                  : []
-                optionsCommandCwd: root.service ? root.service.pluginDir : ""
-                placeholderText: "Search open apps..."
-                emptyText: "No open Hyprland clients found"
-                noSelectionText: "Choose from open apps"
-                triggerLabel: "Choose from open apps"
-                foreground: root.foreground
-                accent: root.accent
-                fontFamily: root.fontFamily
-                onChanged: function(values) {
-                  root.editorClients = values
-                  if (!root.editorName && values.length > 0)
-                    root.editorName = Model.titleFromClient(values[0])
-                }
-              }
-
-              Grid {
-                id: clientEntryGrid
-                width: parent.width
-                height: childrenRect.height
-                columns: width >= C.Style.space(360) ? 2 : 1
-                columnSpacing: C.Style.spacing.rowGap
-                rowSpacing: C.Style.spacing.rowGap
-
-                Ui.TextField {
-                  id: clientField
-                  width: clientEntryGrid.columns === 2
-                    ? clientEntryGrid.width - addClientButton.implicitWidth - clientEntryGrid.columnSpacing
-                    : clientEntryGrid.width
-                  enabled: !root.busy
-                  placeholderText: "Or type an app class, e.g. slack"
-                  foreground: root.foreground
-                  accent: root.accent
-                  font.family: root.fontFamily
-                  onAccepted: root.addManualClient()
-                  onActiveFocusChanged: if (activeFocus) root.reveal(this)
-                }
-
-                Ui.Button {
-                  id: addClientButton
-                  width: clientEntryGrid.columns === 2 ? implicitWidth : clientEntryGrid.width
-                  text: "Add app"
-                  bordered: true
-                  focusable: true
-                  enabled: !root.busy && clientField.text.trim() !== ""
-                  opacity: enabled ? 1 : 0.45
-                  foreground: root.foreground
-                  fontFamily: root.fontFamily
-                  onClicked: root.addManualClient()
-                }
-              }
-
-              Flow {
-                visible: root.editorClients.length > 0
-                width: parent.width
-                height: childrenRect.height
-                spacing: C.Style.spacing.md
-
-                Repeater {
-                  model: root.editorClients
-
-                  Ui.Button {
-                    required property string modelData
-                    text: "x  " + Model.plainText(modelData)
-                    tooltipText: "Remove " + modelData
-                    bordered: true
-                    focusable: true
-                    enabled: !root.busy
-                    horizontalPadding: C.Style.space(8)
-                    verticalPadding: C.Style.space(4)
-                    foreground: root.foreground
-                    fontFamily: root.fontFamily
-                    onClicked: root.editorClients = Model.removeValue(root.editorClients, modelData)
-                  }
-                }
-              }
-            }
-
-            Ui.PanelSeparator {
-              width: parent.width
-              foreground: root.foreground
-            }
-
-            Column {
-              width: parent.width
-              spacing: C.Style.space(8)
-
-              Text {
-                text: "WEBSITES (OPTIONAL)"
-                color: root.foreground
-                font.family: root.fontFamily
-                font.pixelSize: C.Style.font.subtitle
-                font.bold: true
-                font.letterSpacing: 0.8
-              }
-
-              Text {
-                width: parent.width
-                text: "A domain also matches all of its subdomains. App matches still take priority."
-                color: root.muted
-                font.family: root.fontFamily
-                font.pixelSize: C.Style.font.bodySmall
-                wrapMode: Text.WordWrap
-              }
-
-              Grid {
-                id: domainEntryGrid
-                width: parent.width
-                height: childrenRect.height
-                columns: width >= C.Style.space(360) ? 2 : 1
-                columnSpacing: C.Style.spacing.rowGap
-                rowSpacing: C.Style.spacing.rowGap
-
-                Ui.TextField {
-                  id: domainField
-                  width: domainEntryGrid.columns === 2
-                    ? domainEntryGrid.width - addDomainButton.implicitWidth - domainEntryGrid.columnSpacing
-                    : domainEntryGrid.width
-                  enabled: !root.busy
-                  placeholderText: "github.com"
-                  foreground: root.foreground
-                  accent: root.accent
-                  font.family: root.fontFamily
-                  inputMethodHints: Qt.ImhUrlCharactersOnly | Qt.ImhNoPredictiveText
-                  onAccepted: root.addDomain()
-                  onActiveFocusChanged: if (activeFocus) root.reveal(this)
-                }
-
-                Ui.Button {
-                  id: addDomainButton
-                  width: domainEntryGrid.columns === 2 ? implicitWidth : domainEntryGrid.width
-                  text: "Add site"
-                  bordered: true
-                  focusable: true
-                  enabled: !root.busy && domainField.text.trim() !== ""
-                  opacity: enabled ? 1 : 0.45
-                  foreground: root.foreground
-                  fontFamily: root.fontFamily
-                  onClicked: root.addDomain()
-                }
-              }
-
-              Flow {
-                visible: root.editorDomains.length > 0
-                width: parent.width
-                height: childrenRect.height
-                spacing: C.Style.spacing.md
-
-                Repeater {
-                  model: root.editorDomains
-
-                  Ui.Button {
-                    required property string modelData
-                    text: "x  " + Model.plainText(modelData)
-                    tooltipText: "Remove " + modelData
-                    bordered: true
-                    focusable: true
-                    enabled: !root.busy
-                    horizontalPadding: C.Style.space(8)
-                    verticalPadding: C.Style.space(4)
-                    foreground: root.foreground
-                    fontFamily: root.fontFamily
-                    onClicked: root.editorDomains = Model.removeValue(root.editorDomains, modelData)
-                  }
-                }
-              }
-            }
-
-            Flow {
-              width: parent.width
-              height: childrenRect.height
-              spacing: C.Style.spacing.rowGap
-
-              Ui.Button {
-                text: root.busy ? "Saving..." : "Save route"
-                iconText: root.busy ? "\uf110" : "\uf00c"
-                iconSpinning: root.busy
-                bordered: true
-                selected: true
-                focusable: true
-                enabled: !root.busy
-                opacity: enabled ? 1 : 0.45
-                foreground: root.foreground
-                fontFamily: root.fontFamily
-                onClicked: root.saveEditor()
-              }
-
-              Ui.Button {
-                text: "Cancel"
-                bordered: true
-                focusable: true
-                enabled: !root.busy
-                foreground: root.foreground
-                fontFamily: root.fontFamily
-                onClicked: root.leaveEditor()
+            sourceComponent: editorComponent
+            onLoaded: {
+              if (root.pendingEditorFocus === "ruleName" && item && item.ruleNameField) {
+                root.pendingEditorFocus = ""
+                Qt.callLater(function() {
+                  if (editorLoader.item && editorLoader.item.ruleNameField)
+                    editorLoader.item.ruleNameField.forceActiveFocus()
+                })
               }
             }
           }
@@ -1096,6 +840,1244 @@ Ui.Panel {
           root.deleteIndex = -1
         }
         onConfirmed: root.confirmDelete()
+      }
+    }
+  }
+
+  Component {
+    id: editorComponent
+
+    Column {
+      id: editor
+      width: parent ? parent.width : 0
+      spacing: C.Style.spacing.panelGap
+
+      readonly property alias ruleNameField: ruleNameField
+      readonly property alias clientPicker: clientPicker
+      readonly property alias clientField: clientField
+      readonly property alias domainField: domainField
+
+      Item {
+        width: parent.width
+        height: Math.max(backButton.implicitHeight, editorHeading.implicitHeight)
+
+        Ui.Button {
+          id: backButton
+          anchors.left: parent.left
+          anchors.verticalCenter: parent.verticalCenter
+          text: "Back"
+          iconText: "\uf060"
+          bordered: true
+          focusable: true
+          enabled: !root.busy
+          foreground: root.foreground
+          fontFamily: root.fontFamily
+          onClicked: root.leaveEditor()
+        }
+
+        Column {
+          id: editorHeading
+          anchors.left: backButton.right
+          anchors.leftMargin: C.Style.space(14)
+          anchors.right: parent.right
+          anchors.verticalCenter: parent.verticalCenter
+          spacing: C.Style.spacing.xs
+
+          Text {
+            width: parent.width
+            text: root.editingIndex < 0 ? "NEW ROUTE" : "EDIT ROUTE"
+            color: root.foreground
+            font.family: root.fontFamily
+            font.pixelSize: C.Style.font.subtitle
+            font.bold: true
+            font.letterSpacing: 0.9
+          }
+
+          Text {
+            width: parent.width
+            text: "Choose what should match, then where its links should open."
+            color: root.muted
+            font.family: root.fontFamily
+            font.pixelSize: C.Style.font.caption
+            elide: Text.ElideRight
+          }
+        }
+      }
+
+      Column {
+        width: parent.width
+        spacing: C.Style.space(8)
+
+        Text {
+          text: "ROUTE NAME"
+          color: root.muted
+          font.family: root.fontFamily
+          font.pixelSize: C.Style.font.caption
+          font.bold: true
+          font.letterSpacing: 0.8
+        }
+
+        RouteTextField {
+          id: ruleNameField
+          width: parent.width
+          enabled: !root.busy
+          text: root.editorName
+          placeholderText: "Work links"
+          maximumLength: 80
+          foreground: root.foreground
+          accent: root.accent
+          fontFamily: root.fontFamily
+          helperPath: root.helperPath
+          onTextEdited: root.editorName = text
+          onActiveFocusChanged: if (activeFocus) root.reveal(this)
+        }
+      }
+
+      BrowserChoices {
+        width: parent.width
+        enabled: !root.busy
+        label: "OPEN IN"
+        value: root.editorBrowser
+        options: root.browsers
+        onChanged: function(value) { root.editorBrowser = value }
+      }
+
+      Ui.PanelSeparator {
+        width: parent.width
+        foreground: root.foreground
+      }
+
+      Column {
+        width: parent.width
+        spacing: C.Style.space(8)
+
+        Text {
+          text: "SOURCE APPS"
+          color: root.foreground
+          font.family: root.fontFamily
+          font.pixelSize: C.Style.font.subtitle
+          font.bold: true
+          font.letterSpacing: 0.8
+        }
+
+        Text {
+          width: parent.width
+          text: "Open the picker to see windows reported by hyprctl right now. Select one or several app classes."
+          color: root.muted
+          font.family: root.fontFamily
+          font.pixelSize: C.Style.font.bodySmall
+          wrapMode: Text.WordWrap
+        }
+
+        ClientPicker {
+          id: clientPicker
+          width: parent.width
+          enabled: !root.busy
+          values: root.editorClients
+          options: Model.optionsForValues(root.editorClients)
+          optionsCommand: root.helperPath !== ""
+            ? ["python3", root.helperPath, "client-options"]
+            : []
+          optionsCommandCwd: root.service ? root.service.pluginDir : ""
+          helperPath: root.helperPath
+          placeholderText: "Search open apps..."
+          emptyText: "No open Hyprland clients found"
+          noSelectionText: "Choose from open apps"
+          triggerLabel: "Choose from open apps"
+          foreground: root.foreground
+          accent: root.accent
+          fontFamily: root.fontFamily
+          onChanged: function(values) {
+            root.editorClients = values
+            if (!root.editorName && values.length > 0)
+              root.editorName = Model.titleFromClient(values[0])
+          }
+        }
+
+        Grid {
+          id: clientEntryGrid
+          width: parent.width
+          height: childrenRect.height
+          columns: width >= C.Style.space(360) ? 2 : 1
+          columnSpacing: C.Style.spacing.rowGap
+          rowSpacing: C.Style.spacing.rowGap
+
+          RouteTextField {
+            id: clientField
+            width: clientEntryGrid.columns === 2
+              ? clientEntryGrid.width - addClientButton.implicitWidth - clientEntryGrid.columnSpacing
+              : clientEntryGrid.width
+            enabled: !root.busy
+            text: root.editorClientDraft
+            placeholderText: "Or type an app class, e.g. slack"
+            maximumLength: 255
+            foreground: root.foreground
+            accent: root.accent
+            fontFamily: root.fontFamily
+            helperPath: root.helperPath
+            onTextEdited: root.editorClientDraft = text
+            onAccepted: root.addManualClient()
+            onActiveFocusChanged: if (activeFocus) root.reveal(this)
+          }
+
+          Ui.Button {
+            id: addClientButton
+            width: clientEntryGrid.columns === 2 ? implicitWidth : clientEntryGrid.width
+            text: "Add app"
+            bordered: true
+            focusable: true
+            enabled: !root.busy && clientField.text.trim() !== ""
+            opacity: enabled ? 1 : 0.45
+            foreground: root.foreground
+            fontFamily: root.fontFamily
+            onClicked: root.addManualClient()
+          }
+        }
+
+        Flow {
+          visible: root.editorClients.length > 0
+          width: parent.width
+          height: childrenRect.height
+          spacing: C.Style.spacing.md
+
+          Repeater {
+            model: root.editorClients
+
+            Ui.Button {
+              required property string modelData
+              text: "x  " + Model.plainText(modelData)
+              tooltipText: "Remove " + modelData
+              bordered: true
+              focusable: true
+              enabled: !root.busy
+              horizontalPadding: C.Style.space(8)
+              verticalPadding: C.Style.space(4)
+              foreground: root.foreground
+              fontFamily: root.fontFamily
+              onClicked: root.editorClients = Model.removeValue(root.editorClients, modelData)
+            }
+          }
+        }
+      }
+
+      Ui.PanelSeparator {
+        width: parent.width
+        foreground: root.foreground
+      }
+
+      Column {
+        width: parent.width
+        spacing: C.Style.space(8)
+
+        Text {
+          text: "WEBSITES (OPTIONAL)"
+          color: root.foreground
+          font.family: root.fontFamily
+          font.pixelSize: C.Style.font.subtitle
+          font.bold: true
+          font.letterSpacing: 0.8
+        }
+
+        Text {
+          width: parent.width
+          text: "A domain also matches all of its subdomains. App matches still take priority."
+          color: root.muted
+          font.family: root.fontFamily
+          font.pixelSize: C.Style.font.bodySmall
+          wrapMode: Text.WordWrap
+        }
+
+        Grid {
+          id: domainEntryGrid
+          width: parent.width
+          height: childrenRect.height
+          columns: width >= C.Style.space(360) ? 2 : 1
+          columnSpacing: C.Style.spacing.rowGap
+          rowSpacing: C.Style.spacing.rowGap
+
+          RouteTextField {
+            id: domainField
+            width: domainEntryGrid.columns === 2
+              ? domainEntryGrid.width - addDomainButton.implicitWidth - domainEntryGrid.columnSpacing
+              : domainEntryGrid.width
+            enabled: !root.busy
+            text: root.editorDomainDraft
+            placeholderText: "github.com"
+            maximumLength: 2048
+            foreground: root.foreground
+            accent: root.accent
+            fontFamily: root.fontFamily
+            helperPath: root.helperPath
+            inputMethodHints: Qt.ImhUrlCharactersOnly | Qt.ImhNoPredictiveText
+            onTextEdited: root.editorDomainDraft = text
+            onAccepted: root.addDomain()
+            onActiveFocusChanged: if (activeFocus) root.reveal(this)
+          }
+
+          Ui.Button {
+            id: addDomainButton
+            width: domainEntryGrid.columns === 2 ? implicitWidth : domainEntryGrid.width
+            text: "Add site"
+            bordered: true
+            focusable: true
+            enabled: !root.busy && domainField.text.trim() !== ""
+            opacity: enabled ? 1 : 0.45
+            foreground: root.foreground
+            fontFamily: root.fontFamily
+            onClicked: root.addDomain()
+          }
+        }
+
+        Flow {
+          visible: root.editorDomains.length > 0
+          width: parent.width
+          height: childrenRect.height
+          spacing: C.Style.spacing.md
+
+          Repeater {
+            model: root.editorDomains
+
+            Ui.Button {
+              required property string modelData
+              text: "x  " + Model.plainText(modelData)
+              tooltipText: "Remove " + modelData
+              bordered: true
+              focusable: true
+              enabled: !root.busy
+              horizontalPadding: C.Style.space(8)
+              verticalPadding: C.Style.space(4)
+              foreground: root.foreground
+              fontFamily: root.fontFamily
+              onClicked: root.editorDomains = Model.removeValue(root.editorDomains, modelData)
+            }
+          }
+        }
+      }
+
+      Flow {
+        width: parent.width
+        height: childrenRect.height
+        spacing: C.Style.spacing.rowGap
+
+        Ui.Button {
+          text: root.busy ? "Saving..." : "Save route"
+          iconText: root.busy ? "\uf110" : "\uf00c"
+          iconSpinning: root.busy
+          bordered: true
+          selected: true
+          focusable: true
+          enabled: !root.busy
+          opacity: enabled ? 1 : 0.45
+          foreground: root.foreground
+          fontFamily: root.fontFamily
+          onClicked: root.saveEditor()
+        }
+
+        Ui.Button {
+          text: "Cancel"
+          bordered: true
+          focusable: true
+          enabled: !root.busy
+          foreground: root.foreground
+          fontFamily: root.fontFamily
+          onClicked: root.leaveEditor()
+        }
+      }
+    }
+  }
+
+  // Single-line input backed by TextEdit (PlainText) rather than TextInput /
+  // TextField: QQuickTextEdit checks clipboard availability by format only
+  // (QMimeData::hasText), whereas QQuickTextInput synchronously reads
+  // QMimeData::text() on clipboard changes. Explicit paste is intercepted and
+  // read asynchronously with strict byte, character, and time limits.
+  component RouteTextField: FocusScope {
+    id: field
+
+    property string text: ""
+    property string placeholderText: ""
+    property int maximumLength: 255
+    property int inputMethodHints: Qt.ImhNone
+    property color foreground: C.Color.foreground
+    property color accent: C.Color.accent
+    property color selectionTint: C.Style.selectionFillFor(foreground, accent)
+    property string fontFamily: C.Style.font.family
+    property int fontPixelSize: C.Style.font.body
+    property real horizontalPadding: C.Style.spacing.controlPaddingX
+    property real verticalPadding: C.Style.spacing.inputPaddingY
+    property string helperPath: ""
+    property bool hasCursor: false
+
+    signal accepted()
+    signal textEdited()
+    signal keyPressed(var event)
+
+    property bool _syncing: false
+    property int _pasteSeq: 0
+
+    readonly property bool _focused: field.activeFocus
+    readonly property bool _hot: hoverHandler.hovered || field.hasCursor
+    readonly property var _borderSpec: C.Border.controlSpec(
+      _focused ? "focus" : (_hot ? "hover-cursor" : "normal"),
+      field.foreground,
+      field.accent)
+    readonly property real _leftInset: horizontalPadding + C.Border.left(_borderSpec)
+    readonly property real _rightInset: horizontalPadding + C.Border.right(_borderSpec)
+    readonly property real _topInset: verticalPadding + C.Border.top(_borderSpec)
+    readonly property real _bottomInset: verticalPadding + C.Border.bottom(_borderSpec)
+
+    activeFocusOnTab: true
+    implicitWidth: C.Style.space(220)
+    implicitHeight: Math.max(
+      C.Style.spacing.controlHeight,
+      Math.ceil(textMetrics.height + _topInset + _bottomInset))
+
+    function sanitize(value) {
+      var cleaned = String(value || "")
+        .replace(/[\r\n\t]+/g, " ")
+        .replace(/[\x00-\x1f\x7f]/g, "")
+      if (field.maximumLength > 0 && cleaned.length > field.maximumLength)
+        cleaned = cleaned.slice(0, field.maximumLength)
+      return cleaned
+    }
+
+    function insertBounded(pasted) {
+      if (!field.enabled) return
+      var cleaned = sanitize(pasted)
+      if (cleaned === "") return
+      var start = Math.min(edit.selectionStart, edit.selectionEnd)
+      var end = Math.max(edit.selectionStart, edit.selectionEnd)
+      var before = edit.text.slice(0, start)
+      var after = edit.text.slice(end)
+      var allowance = field.maximumLength > 0
+        ? Math.max(0, field.maximumLength - (before.length + after.length))
+        : cleaned.length
+      if (allowance <= 0) return
+      var insertion = cleaned.slice(0, allowance)
+      var nextText = before + insertion + after
+      _syncing = true
+      edit.text = nextText
+      edit.cursorPosition = start + insertion.length
+      field.text = nextText
+      _syncing = false
+      field.textEdited()
+    }
+
+    function pasteFromClipboard(primary) {
+      if (!field.enabled || field.helperPath === "") return
+      var selectedLen = Math.abs(edit.selectionEnd - edit.selectionStart)
+      var remaining = field.maximumLength > 0
+        ? Math.max(0, field.maximumLength - (edit.length - selectedLen))
+        : 512
+      var limit = Math.min(remaining, 2048)
+      if (limit <= 0) return
+
+      _pasteSeq++
+      pasteTimeout.stop()
+      pasteProc.running = false
+      var command = ["python3", field.helperPath, "clipboard-text", "--max-chars", String(limit)]
+      if (primary) command.push("--primary")
+      pasteProc.seq = _pasteSeq
+      pasteProc.command = command
+      pasteTimeout.restart()
+      pasteProc.running = true
+    }
+
+    onTextChanged: {
+      if (_syncing) return
+      var next = sanitize(text)
+      _syncing = true
+      if (edit.text !== next) edit.text = next
+      if (field.text !== next) field.text = next
+      _syncing = false
+    }
+
+    Component.onCompleted: {
+      _syncing = true
+      edit.text = sanitize(field.text)
+      _syncing = false
+    }
+
+    Component.onDestruction: {
+      pasteTimeout.stop()
+      pasteProc.running = false
+    }
+
+    FontMetrics {
+      id: textMetrics
+      font.family: field.fontFamily
+      font.pixelSize: field.fontPixelSize
+    }
+
+    HoverHandler {
+      id: hoverHandler
+      cursorShape: Qt.IBeamCursor
+    }
+
+    Timer {
+      id: pasteTimeout
+      interval: 1500
+      repeat: false
+      onTriggered: {
+        pasteProc.running = false
+      }
+    }
+
+    Process {
+      id: pasteProc
+      running: false
+      command: []
+      property int seq: 0
+
+      stdout: StdioCollector {
+        waitForEnd: true
+        onStreamFinished: {
+          if (pasteProc.seq !== field._pasteSeq) return
+          pasteTimeout.stop()
+          var raw = String(text || "").trim()
+          if (raw === "") return
+          try {
+            var parsed = JSON.parse(raw)
+            if (parsed && parsed.ok && typeof parsed.text === "string")
+              field.insertBounded(parsed.text)
+          } catch (error) {
+          }
+        }
+      }
+
+      onExited: {
+        if (seq === field._pasteSeq) pasteTimeout.stop()
+      }
+    }
+
+    Ui.BorderSurface {
+      anchors.fill: parent
+      color: C.Style.controlFill(field._focused, field._hot, field.foreground, field.accent)
+      borderSpec: field._borderSpec
+      radius: C.Style.cornerRadius
+    }
+
+    MouseArea {
+      anchors.fill: parent
+      acceptedButtons: Qt.LeftButton
+      cursorShape: Qt.IBeamCursor
+      onPressed: function(mouse) {
+        edit.forceActiveFocus()
+        mouse.accepted = false
+      }
+    }
+
+    Flickable {
+      id: viewport
+      anchors.left: parent.left
+      anchors.right: parent.right
+      anchors.top: parent.top
+      anchors.bottom: parent.bottom
+      anchors.leftMargin: field._leftInset
+      anchors.rightMargin: field._rightInset
+      anchors.topMargin: field._topInset
+      anchors.bottomMargin: field._bottomInset
+      clip: true
+      contentWidth: Math.max(width, edit.paintedWidth + 2)
+      contentHeight: height
+      flickableDirection: Flickable.HorizontalFlick
+      boundsBehavior: Flickable.StopAtBounds
+      interactive: contentWidth > width
+
+      function ensureVisible(rect) {
+        if (contentX >= rect.x)
+          contentX = Math.max(0, rect.x)
+        else if (contentX + width <= rect.x + rect.width)
+          contentX = Math.max(0, rect.x + rect.width - width)
+      }
+
+      Text {
+        anchors.left: parent.left
+        anchors.right: parent.right
+        anchors.verticalCenter: parent.verticalCenter
+        visible: edit.text === "" && !edit.inputMethodComposing && field.placeholderText !== ""
+        text: field.placeholderText
+        textFormat: Text.PlainText
+        color: Qt.darker(field.foreground, 1.6)
+        font.family: field.fontFamily
+        font.pixelSize: field.fontPixelSize
+        elide: Text.ElideRight
+      }
+
+      TextEdit {
+        id: edit
+        width: Math.max(viewport.width, paintedWidth + 2)
+        height: viewport.height
+        focus: true
+        enabled: field.enabled
+        textFormat: TextEdit.PlainText
+        wrapMode: TextEdit.NoWrap
+        verticalAlignment: TextEdit.AlignVCenter
+        selectByMouse: true
+        persistentSelection: false
+        color: field.foreground
+        selectionColor: field.selectionTint
+        selectedTextColor: field.foreground
+        font.family: field.fontFamily
+        font.pixelSize: field.fontPixelSize
+        inputMethodHints: field.inputMethodHints
+
+        onCursorRectangleChanged: viewport.ensureVisible(cursorRectangle)
+
+        onTextChanged: {
+          if (field._syncing) return
+          var sanitized = field.sanitize(text)
+          if (sanitized !== text) {
+            var pos = Math.min(cursorPosition, sanitized.length)
+            field._syncing = true
+            text = sanitized
+            cursorPosition = pos
+            field._syncing = false
+          }
+          if (field.text !== sanitized) {
+            field._syncing = true
+            field.text = sanitized
+            field._syncing = false
+          }
+          field.textEdited()
+        }
+
+        Keys.priority: Keys.BeforeItem
+        Keys.onPressed: function(event) {
+          field.keyPressed(event)
+          if (event.accepted) return
+
+          if (event.matches(StandardKey.Paste)
+              || ((event.modifiers & Qt.ControlModifier) && event.key === Qt.Key_V)
+              || ((event.modifiers & Qt.ShiftModifier) && event.key === Qt.Key_Insert)) {
+            event.accepted = true
+            field.pasteFromClipboard(false)
+            return
+          }
+          if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
+            event.accepted = true
+            field.accepted()
+            return
+          }
+          if (event.key === Qt.Key_Tab) {
+            var next = field.nextItemInFocusChain(true)
+            if (next) next.forceActiveFocus()
+            event.accepted = true
+            return
+          }
+          if (event.key === Qt.Key_Backtab) {
+            var prev = field.nextItemInFocusChain(false)
+            if (prev) prev.forceActiveFocus()
+            event.accepted = true
+            return
+          }
+        }
+      }
+
+      MouseArea {
+        anchors.fill: parent
+        acceptedButtons: Qt.MiddleButton
+        cursorShape: Qt.IBeamCursor
+        onClicked: {
+          edit.forceActiveFocus()
+          field.pasteFromClipboard(true)
+        }
+      }
+    }
+  }
+
+  component ClientPicker: Item {
+    id: picker
+
+    property var values: []
+    property var options: []
+    property var optionsCommand: []
+    property string optionsCommandCwd: ""
+    property string helperPath: ""
+    property string placeholderText: "Search..."
+    property string emptyText: "No options"
+    property string noSelectionText: "None selected"
+    property string triggerLabel: ""
+
+    property color foreground: C.Color.popups.text
+    property color background: C.Color.popups.background
+    property color popupBorder: C.Color.popups.border
+    property color accent: C.Color.accent
+    readonly property var popupBorderSpec: C.Border.localOrSurfaceSpec(
+      "popups", "border", popupBorder, C.Color.popups.border, C.Style.normalBorderWidth)
+    property string fontFamily: C.Style.font.family
+    property int rowHeight: C.Style.spacing.controlHeight
+    property int popupRowHeight: C.Style.spacing.popupRowHeight
+
+    signal changed(var values)
+
+    property var resolvedOptions: []
+    property var filtered: []
+    property string searchQuery: ""
+    property bool loadingOptions: false
+    property string optionsError: ""
+    property int refreshSeq: 0
+    readonly property int refreshTimeoutMs: 6000
+
+    function normalizeOption(option) {
+      if (option && typeof option === "object") {
+        return {
+          value: String(option.value),
+          label: String(option.label !== undefined ? option.label : option.value),
+          description: option.description ? String(option.description) : ""
+        }
+      }
+      var text = String(option)
+      return { value: text, label: text, description: "" }
+    }
+
+    function arrayFrom(source) {
+      if (!source || typeof source.length !== "number" || typeof source === "string") return []
+      var out = []
+      for (var i = 0; i < source.length; i++) out.push(source[i])
+      return out
+    }
+
+    function normalizeAll(list) {
+      var out = []
+      var src = arrayFrom(list)
+      var seen = ({})
+      for (var i = 0; i < src.length; i++) {
+        var normalized = normalizeOption(src[i])
+        if (!normalized.value || seen[normalized.value]) continue
+        seen[normalized.value] = true
+        out.push(normalized)
+      }
+      return out
+    }
+
+    function isSelected(value) {
+      var target = String(value)
+      var arr = arrayFrom(values)
+      for (var i = 0; i < arr.length; i++) {
+        if (String(arr[i]) === target) return true
+      }
+      return false
+    }
+
+    function toggleValue(value) {
+      var target = String(value)
+      var arr = arrayFrom(values)
+      var index = arr.indexOf(target)
+      if (index === -1) arr.push(target)
+      else arr.splice(index, 1)
+      picker.values = arr
+      picker.changed(arr)
+    }
+
+    function selectionLabel() {
+      var arr = arrayFrom(values)
+      if (arr.length === 0) return ""
+      var labels = []
+      var byValue = ({})
+      for (var i = 0; i < resolvedOptions.length; i++)
+        byValue[resolvedOptions[i].value] = resolvedOptions[i].label
+      for (var j = 0; j < arr.length; j++)
+        labels.push(byValue[String(arr[j])] || String(arr[j]))
+      if (labels.length <= 3) return labels.join(", ")
+      return arr.length + " selected"
+    }
+
+    function recomputeFiltered() {
+      var q = String(searchQuery || "").toLowerCase()
+      if (!q) {
+        filtered = resolvedOptions
+        return
+      }
+      var out = []
+      for (var i = 0; i < resolvedOptions.length; i++) {
+        var option = resolvedOptions[i]
+        if (option.label.toLowerCase().indexOf(q) !== -1
+            || option.description.toLowerCase().indexOf(q) !== -1
+            || option.value.toLowerCase().indexOf(q) !== -1) {
+          out.push(option)
+        }
+      }
+      filtered = out
+    }
+
+    function rebuildFromStatic() {
+      resolvedOptions = normalizeAll(options)
+      recomputeFiltered()
+    }
+
+    function parseCommandOutput(text) {
+      var raw = String(text || "").trim()
+      if (raw === "") return { options: [], error: "" }
+      if (raw.charAt(0) === "[") {
+        try {
+          return { options: JSON.parse(raw), error: "" }
+        } catch (error) {
+          return { options: [], error: "Could not read open apps." }
+        }
+      }
+      var out = []
+      var lines = raw.split(/\r?\n/)
+      for (var i = 0; i < lines.length; i++) {
+        var line = lines[i].trim()
+        if (line !== "") out.push(line)
+      }
+      return { options: out, error: "" }
+    }
+
+    function refresh() {
+      var command = arrayFrom(optionsCommand)
+      if (command.length === 0) {
+        rebuildFromStatic()
+        return
+      }
+      refreshSeq++
+      loadingOptions = true
+      optionsError = ""
+      optionsProcess.command = command
+      optionsProcess.workingDirectory = optionsCommandCwd
+      optionsProcess.running = false
+      optionsProcess.running = true
+      refreshTimeoutTimer.restart()
+    }
+
+    implicitWidth: C.Style.spacing.searchableDropdownWidth
+    implicitHeight: rowHeight
+
+    onOptionsChanged: {
+      if (!pickerPopup.opened) rebuildFromStatic()
+    }
+
+    Component.onCompleted: rebuildFromStatic()
+    Component.onDestruction: {
+      refreshTimeoutTimer.stop()
+      optionsProcess.running = false
+    }
+
+    Timer {
+      id: refreshTimeoutTimer
+      interval: picker.refreshTimeoutMs
+      repeat: false
+      onTriggered: {
+        if (!picker.loadingOptions) return
+        optionsProcess.running = false
+        picker.loadingOptions = false
+        picker.optionsError = "Timed out while listing open apps."
+      }
+    }
+
+    Process {
+      id: optionsProcess
+      running: false
+      command: []
+      property int seq: 0
+
+      stdout: StdioCollector {
+        waitForEnd: true
+        onStreamFinished: {
+          if (optionsProcess.seq !== picker.refreshSeq) return
+          var parsed = picker.parseCommandOutput(text)
+          if (parsed.error) {
+            picker.optionsError = parsed.error
+            picker.resolvedOptions = picker.normalizeAll(picker.options)
+          } else {
+            var combined = picker.arrayFrom(picker.options)
+            for (var i = 0; i < parsed.options.length; i++) combined.push(parsed.options[i])
+            picker.resolvedOptions = picker.normalizeAll(combined)
+          }
+          picker.recomputeFiltered()
+          picker.loadingOptions = false
+          refreshTimeoutTimer.stop()
+        }
+      }
+
+      onRunningChanged: if (running) seq = picker.refreshSeq
+
+      onExited: function(exitCode) {
+        if (seq !== picker.refreshSeq) return
+        refreshTimeoutTimer.stop()
+        if (exitCode !== 0) {
+          picker.loadingOptions = false
+          picker.optionsError = "Could not list open apps."
+        }
+      }
+    }
+
+    Ui.BorderSurface {
+      id: trigger
+      anchors.fill: parent
+      radius: C.Style.cornerRadius
+
+      readonly property bool _focused: trigger.activeFocus
+      readonly property bool _hot: triggerHover.hovered
+      readonly property var _borderSpec: C.Border.controlSpec(
+        trigger._focused ? "focus" : (trigger._hot ? "hover-cursor" : "normal"),
+        picker.foreground,
+        picker.accent)
+
+      color: C.Style.controlFill(trigger._focused, trigger._hot, picker.foreground, picker.accent)
+      borderSpec: _borderSpec
+      activeFocusOnTab: true
+
+      HoverHandler {
+        id: triggerHover
+      }
+
+      Keys.onPressed: function(event) {
+        if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter
+            || event.key === Qt.Key_Space || event.key === Qt.Key_Down) {
+          pickerPopup.opened ? pickerPopup.close() : pickerPopup.open()
+          event.accepted = true
+        } else if (event.key === Qt.Key_Escape && pickerPopup.opened) {
+          pickerPopup.close()
+          event.accepted = true
+        }
+      }
+
+      Text {
+        textFormat: Text.PlainText
+        anchors.left: parent.left
+        anchors.right: chevron.left
+        anchors.verticalCenter: parent.verticalCenter
+        anchors.leftMargin: trigger.borderLeft + C.Style.spacing.controlPaddingX
+        anchors.rightMargin: trigger.borderRight + C.Style.spacing.md
+        text: picker.selectionLabel() || picker.triggerLabel || picker.noSelectionText
+        color: picker.selectionLabel() ? picker.foreground : Qt.darker(picker.foreground, 1.5)
+        font.family: picker.fontFamily
+        font.pixelSize: C.Style.font.body
+        elide: Text.ElideRight
+      }
+
+      Text {
+        id: chevron
+        anchors.right: parent.right
+        anchors.verticalCenter: parent.verticalCenter
+        anchors.rightMargin: trigger.borderRight + C.Style.spacing.controlGap
+        text: "󰅀"
+        color: Qt.darker(picker.foreground, 1.2)
+        font.family: picker.fontFamily
+        font.pixelSize: C.Style.font.body
+      }
+
+      MouseArea {
+        anchors.fill: parent
+        cursorShape: Qt.PointingHandCursor
+        onClicked: {
+          trigger.forceActiveFocus()
+          pickerPopup.opened ? pickerPopup.close() : pickerPopup.open()
+        }
+      }
+
+      QQC.Popup {
+        id: pickerPopup
+        closePolicy: QQC.Popup.CloseOnPressOutsideParent | QQC.Popup.CloseOnEscape
+        parent: trigger
+        property real _anchorX: 0
+        property real _anchorY: 0
+        property real _availableBelow: 0
+        readonly property var _windowItem: trigger.Window.window ? trigger.Window.window.contentItem : null
+        readonly property real _windowHeight: _windowItem ? _windowItem.height : 0
+        readonly property real _idealContent: resultList.contentHeight + C.Style.space(50)
+        readonly property real _maxRowsHeight: picker.popupRowHeight * 6 + 5 * C.Style.spacing.labelGap + C.Style.space(50)
+
+        function reposition() {
+          if (!parent) return
+          var point = trigger.mapToItem(parent, 0, trigger.height + C.Style.spacing.xxs)
+          _anchorX = point.x
+          _anchorY = point.y
+          var win = _windowItem
+            ? trigger.mapToItem(_windowItem, 0, trigger.height + C.Style.spacing.xxs)
+            : point
+          _availableBelow = Math.max(0, _windowHeight - win.y - C.Style.space(12))
+        }
+
+        x: _anchorX
+        y: _anchorY
+        width: trigger.width
+        implicitHeight: Math.min(_availableBelow, _idealContent, _maxRowsHeight)
+        padding: C.Style.spacing.hairline
+        leftPadding: C.Border.left(picker.popupBorderSpec) + C.Style.spacing.hairline
+        rightPadding: C.Border.right(picker.popupBorderSpec) + C.Style.spacing.hairline
+        topPadding: C.Border.top(picker.popupBorderSpec) + C.Style.spacing.hairline
+        bottomPadding: C.Border.bottom(picker.popupBorderSpec) + C.Style.spacing.hairline
+        focus: true
+
+        Connections {
+          target: trigger
+          function onXChanged() { pickerPopup.reposition() }
+          function onYChanged() { pickerPopup.reposition() }
+          function onWidthChanged() { pickerPopup.reposition() }
+          function onHeightChanged() { pickerPopup.reposition() }
+        }
+
+        background: Ui.BorderSurface {
+          color: picker.background
+          borderSpec: picker.popupBorderSpec
+          radius: C.Style.cornerRadius
+        }
+
+        onOpened: {
+          reposition()
+          picker.searchQuery = ""
+          picker.refresh()
+          picker.recomputeFiltered()
+          Qt.callLater(function() {
+            if (searchFieldLoader.item) searchFieldLoader.item.forceActiveFocus()
+          })
+        }
+
+        onClosed: {
+          picker.searchQuery = ""
+          picker.recomputeFiltered()
+        }
+
+        contentItem: Column {
+          spacing: 0
+
+          Item {
+            id: searchHeader
+            width: parent.width
+            height: picker.popupRowHeight + C.Style.spacing.controlPaddingX
+
+            Row {
+              anchors.fill: parent
+              anchors.margins: C.Style.spacing.md
+              spacing: C.Style.spacing.rowGap
+
+              Loader {
+                id: searchFieldLoader
+                active: pickerPopup.opened
+                width: parent.width - refreshButton.width - parent.spacing
+                height: parent.height
+                sourceComponent: Component {
+                  RouteTextField {
+                    anchors.fill: parent
+                    text: picker.searchQuery
+                    placeholderText: picker.placeholderText
+                    maximumLength: 120
+                    foreground: picker.foreground
+                    accent: picker.accent
+                    fontFamily: picker.fontFamily
+                    fontPixelSize: C.Style.font.body
+                    helperPath: picker.helperPath
+
+                    onTextEdited: {
+                      picker.searchQuery = text
+                      picker.recomputeFiltered()
+                      if (resultList.count > 0) resultList.currentIndex = 0
+                    }
+
+                    onKeyPressed: function(event) {
+                      if (event.key === Qt.Key_Escape) {
+                        pickerPopup.close()
+                        event.accepted = true
+                      } else if (event.key === Qt.Key_Down) {
+                        if (resultList.count > 0) {
+                          resultList.currentIndex = 0
+                          resultList.forceActiveFocus()
+                        }
+                        event.accepted = true
+                      } else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
+                        if (resultList.count > 0) {
+                          resultList.currentIndex = 0
+                          resultList.toggleCurrent()
+                        }
+                        event.accepted = true
+                      }
+                    }
+                  }
+                }
+              }
+
+              Ui.BorderSurface {
+                id: refreshButton
+                visible: picker.arrayFrom(picker.optionsCommand).length > 0
+                enabled: !picker.loadingOptions
+                width: parent.height
+                height: parent.height
+                radius: C.Style.cornerRadius
+                color: refreshHover.hovered
+                  ? C.Style.hoverFillFor(picker.foreground, picker.accent)
+                  : C.Style.normalFillFor(picker.foreground, picker.accent)
+                borderSpec: refreshHover.hovered
+                  ? C.Border.controlSpec("hover-cursor", picker.foreground, picker.accent)
+                  : C.Border.controlSpec("normal", picker.foreground, picker.accent)
+
+                Text {
+                  textFormat: Text.PlainText
+                  anchors.centerIn: parent
+                  text: picker.loadingOptions ? "󰦖" : "󰑐"
+                  color: picker.foreground
+                  font.family: picker.fontFamily
+                  font.pixelSize: C.Style.font.body
+
+                  RotationAnimator on rotation {
+                    running: picker.loadingOptions && !C.Style.reduceMotion
+                    from: 0
+                    to: 360
+                    duration: C.Style.duration(800)
+                    loops: Animation.Infinite
+                  }
+                }
+
+                HoverHandler { id: refreshHover }
+                MouseArea {
+                  anchors.fill: parent
+                  cursorShape: Qt.PointingHandCursor
+                  onClicked: picker.refresh()
+                }
+              }
+            }
+          }
+
+          Rectangle {
+            width: parent.width
+            height: 1
+            color: C.Util.alpha(picker.foreground, 0.10)
+          }
+
+          Item {
+            width: parent.width
+            height: pickerPopup.height - searchHeader.height - C.Style.spacing.xxs - 1
+
+            Text {
+              textFormat: Text.PlainText
+              anchors.centerIn: parent
+              visible: resultList.count === 0
+              text: picker.loadingOptions
+                ? "Loading..."
+                : (picker.optionsError !== "" ? picker.optionsError : picker.emptyText)
+              color: Qt.darker(picker.foreground, 1.6)
+              font.family: picker.fontFamily
+              font.pixelSize: C.Style.font.body
+            }
+
+            ListView {
+              id: resultList
+              anchors.fill: parent
+              spacing: C.Style.spacing.labelGap
+              clip: true
+              boundsBehavior: Flickable.StopAtBounds
+              model: picker.filtered
+              currentIndex: -1
+              keyNavigationEnabled: false
+
+              function toggleCurrent() {
+                if (currentIndex < 0 || currentIndex >= picker.filtered.length) return
+                picker.toggleValue(picker.filtered[currentIndex].value)
+              }
+
+              Keys.priority: Keys.BeforeItem
+              Keys.onPressed: function(event) {
+                if (event.key === Qt.Key_Escape) {
+                  pickerPopup.close()
+                  event.accepted = true
+                } else if (event.key === Qt.Key_Down || event.text === "j") {
+                  if (resultList.currentIndex < resultList.count - 1)
+                    resultList.currentIndex = resultList.currentIndex + 1
+                  event.accepted = true
+                } else if (event.key === Qt.Key_Up || event.text === "k") {
+                  if (resultList.currentIndex <= 0) {
+                    if (searchFieldLoader.item) searchFieldLoader.item.forceActiveFocus()
+                    event.accepted = true
+                    return
+                  }
+                  resultList.currentIndex = resultList.currentIndex - 1
+                  event.accepted = true
+                } else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter
+                           || event.key === Qt.Key_Space) {
+                  resultList.toggleCurrent()
+                  event.accepted = true
+                }
+              }
+
+              delegate: Rectangle {
+                id: optionRow
+                required property var modelData
+                required property int index
+
+                readonly property bool selected: picker.isSelected(modelData.value)
+
+                width: resultList.width
+                height: Math.max(picker.popupRowHeight, rowContent.implicitHeight + C.Style.spacing.rowPaddingX)
+                color: index === resultList.currentIndex
+                  ? C.Style.hoverFillFor(picker.foreground, picker.accent)
+                  : "transparent"
+
+                Row {
+                  id: rowContent
+                  anchors.left: parent.left
+                  anchors.right: parent.right
+                  anchors.verticalCenter: parent.verticalCenter
+                  anchors.leftMargin: C.Style.spacing.controlPaddingX
+                  anchors.rightMargin: C.Style.spacing.controlPaddingX
+                  spacing: C.Style.spacing.rowGap
+
+                  Ui.BorderSurface {
+                    id: checkbox
+                    width: C.Style.space(16)
+                    height: C.Style.space(16)
+                    radius: Math.max(2, C.Style.cornerRadius / 2)
+                    anchors.verticalCenter: parent.verticalCenter
+                    color: optionRow.selected
+                      ? C.Style.selectedFillFor(picker.foreground, picker.accent)
+                      : "transparent"
+                    borderSpec: optionRow.selected
+                      ? C.Border.controlSpec("selected", picker.foreground, picker.accent)
+                      : C.Border.controlSpec("normal", picker.foreground, picker.accent)
+
+                    Text {
+                      anchors.centerIn: parent
+                      visible: optionRow.selected
+                      text: "✓"
+                      color: C.Style.selectedStateColor(picker.foreground, picker.accent)
+                      font.family: picker.fontFamily
+                      font.pixelSize: Math.round(checkbox.height * 0.85)
+                      font.bold: true
+                    }
+                  }
+
+                  Column {
+                    width: parent.width - checkbox.width - parent.spacing
+                    anchors.verticalCenter: parent.verticalCenter
+                    spacing: C.Style.spacing.xxs
+
+                    Text {
+                      textFormat: Text.PlainText
+                      text: optionRow.modelData.label
+                      color: optionRow.index === resultList.currentIndex
+                        ? C.Style.hoverStateColor(picker.foreground, picker.accent)
+                        : picker.foreground
+                      font.family: picker.fontFamily
+                      font.pixelSize: C.Style.font.body
+                      elide: Text.ElideRight
+                      width: parent.width
+                    }
+
+                    Text {
+                      textFormat: Text.PlainText
+                      visible: text !== ""
+                      text: optionRow.modelData.description
+                      color: Qt.darker(picker.foreground, 1.5)
+                      font.family: picker.fontFamily
+                      font.pixelSize: C.Style.font.caption
+                      elide: Text.ElideRight
+                      width: parent.width
+                    }
+                  }
+                }
+
+                MouseArea {
+                  anchors.fill: parent
+                  hoverEnabled: true
+                  cursorShape: Qt.PointingHandCursor
+                  onPositionChanged: resultList.currentIndex = optionRow.index
+                  onClicked: picker.toggleValue(optionRow.modelData.value)
+                }
+              }
+            }
+          }
+        }
       }
     }
   }
