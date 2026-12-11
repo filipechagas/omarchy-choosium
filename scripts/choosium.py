@@ -529,6 +529,7 @@ def _desktop_entry(path: Path, desktop_id: str, *, include_hidden: bool) -> dict
         "exec": exec_line,
         "icon": entry.get("Icon", "web-browser"),
         "path": str(path),
+        "wmClass": entry.get("StartupWMClass", "").strip(),
     }
 
 
@@ -1231,6 +1232,60 @@ def _private_desktop_command(browser: dict[str, Any], url: str) -> list[str]:
     return command
 
 
+def browser_window_classes(resolved: dict[str, Any] | None, command: list[str]) -> list[str]:
+    # The class the desktop entry declares, then the binary name as a guess at
+    # it (google-chrome-stable runs as google-chrome), like omarchy-launch-browser.
+    classes: list[str] = []
+    if resolved and resolved.get("wmClass"):
+        classes.append(resolved["wmClass"])
+    executable = resolved.get("command", "") if resolved else (command[0] if command else "")
+    guess = Path(executable).name.removesuffix("-stable") if executable else ""
+    if guess and guess.casefold() not in {name.casefold() for name in classes}:
+        classes.append(guess)
+    return classes
+
+
+def _focus_dispatch(address: str) -> bool:
+    # Hyprland 0.57's Lua dispatcher first, then the legacy one for older
+    # releases. Both report success by printing "ok".
+    for command in (
+        ["hyprctl", "dispatch", f'hl.dsp.focus({{ window = "address:{address}" }})'],
+        ["hyprctl", "dispatch", "focuswindow", f"address:{address}"],
+    ):
+        try:
+            result = _run(command, timeout=4)
+        except ChoosiumError:
+            return False
+        if result.returncode == 0 and result.stdout.strip() == "ok":
+            return True
+    return False
+
+
+def focus_browser_window(classes: list[str]) -> bool:
+    """Bring the routed browser's most recently focused window forward.
+
+    Hyprland 0.57 rejects activation requests that lack a valid input serial,
+    so a browser that receives a link through Choosium can no longer raise
+    itself. omarchy-launch-browser focuses the browser for the same reason.
+    """
+    if not classes or not os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"):
+        return False
+    clients = _hyprctl_json(["clients"], required=False)
+    if not isinstance(clients, list):
+        return False
+    windows = sorted(
+        (client for client in clients if isinstance(client, dict) and isinstance(client.get("address"), str)),
+        key=lambda client: client.get("focusHistoryID") if isinstance(client.get("focusHistoryID"), int) else 1 << 30,
+    )
+    for wanted in classes:
+        key = wanted.casefold()
+        for window in windows:
+            names = {str(window.get("class") or "").casefold(), str(window.get("initialClass") or "").casefold()}
+            if key in names:
+                return _focus_dispatch(window["address"])
+    return False
+
+
 def launch_browser(identifier: str, url: str, *, private: bool = False) -> None:
     browsers = discover_browsers(include_hidden=True)
     resolved = resolve_browser(identifier, browsers)
@@ -1272,6 +1327,9 @@ def launch_browser(identifier: str, url: str, *, private: bool = False) -> None:
         )
     except OSError as error:
         raise ChoosiumError("browser-launch-failed", f"Could not open the browser: {error}") from error
+
+    if url:
+        focus_browser_window(browser_window_classes(resolved, command))
 
 
 def _fallback_is_available(config: dict[str, Any], browsers: list[dict[str, Any]]) -> None:

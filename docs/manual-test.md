@@ -42,6 +42,7 @@ export CHOOSIUM_CONFIG="$(mktemp -d)/config.toml"
 ## Routing
 
 - [ ] A link opened from a configured app reaches that app's browser.
+- [ ] A link opened while the routed browser is on another workspace switches to that browser's window with the new tab.
 - [ ] A link opened from a background Herdr pane follows its `herdr` or terminal route while another app is focused.
 - [ ] A link opened by an agent inside a configured terminal follows the terminal route even when the agent process is the nearest ancestor.
 - [ ] A link opened by a `#!/usr/bin/env bash` script started from the Omarchy shell follows a route whose app pattern matches the script's file name.
