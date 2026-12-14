@@ -354,7 +354,9 @@ class RoutingTests(unittest.TestCase):
         ):
             choosium.launch_browser("google-chrome.desktop", "https://example.com")
 
-        self.focus.assert_called_once_with(["Google-chrome"])
+        self.focus.assert_called_once_with(
+            [("Google-chrome", False), ("google-chrome-stable", False), ("google-chrome", True)]
+        )
 
     def test_custom_command_launch_focuses_by_binary_name(self):
         with (
@@ -364,7 +366,7 @@ class RoutingTests(unittest.TestCase):
         ):
             choosium.launch_browser("firefox --new-window", "https://example.com")
 
-        self.focus.assert_called_once_with(["firefox"])
+        self.focus.assert_called_once_with([("firefox", False), ("firefox", True)])
 
     def test_failed_launch_does_not_focus(self):
         with (
@@ -556,22 +558,57 @@ class BrowserFocusTests(unittest.TestCase):
     def _result(self, stdout: str, returncode: int = 0) -> subprocess.CompletedProcess[str]:
         return subprocess.CompletedProcess([], returncode, stdout=stdout, stderr="")
 
-    def test_window_classes_prefer_the_declared_class_then_the_binary_name(self):
+    def test_window_classes_try_exact_names_before_a_prefix(self):
         resolved = {"command": "/usr/bin/google-chrome-stable", "wmClass": "Google-chrome"}
-        # Matching ignores case, so the guess adds nothing here.
-        self.assertEqual(choosium.browser_window_classes(resolved, []), ["Google-chrome"])
-        resolved = {"command": "/usr/bin/vivaldi-stable", "wmClass": "Vivaldi-stable"}
-        self.assertEqual(choosium.browser_window_classes(resolved, []), ["Vivaldi-stable", "vivaldi"])
-        self.assertEqual(choosium.browser_window_classes({"command": "/usr/bin/chromium", "wmClass": "chromium"}, []), ["chromium"])
-        self.assertEqual(choosium.browser_window_classes({"command": "zen-bin"}, []), ["zen-bin"])
-        self.assertEqual(choosium.browser_window_classes(None, ["brave", "--incognito"]), ["brave"])
+        self.assertEqual(
+            choosium.browser_window_classes(resolved, []),
+            [("Google-chrome", False), ("google-chrome-stable", False), ("google-chrome", True)],
+        )
+        # vivaldi-stable.desktop declares "vivaldi", but its windows are "vivaldi-stable".
+        resolved = {"command": "/usr/bin/vivaldi-stable", "wmClass": "vivaldi"}
+        self.assertEqual(
+            choosium.browser_window_classes(resolved, []),
+            [("vivaldi", False), ("vivaldi-stable", False), ("vivaldi", True)],
+        )
+        self.assertEqual(
+            choosium.browser_window_classes({"command": "/usr/bin/chromium", "wmClass": "chromium"}, []),
+            [("chromium", False), ("chromium", True)],
+        )
+        self.assertEqual(choosium.browser_window_classes({"command": "zen-bin"}, []), [("zen-bin", False), ("zen-bin", True)])
+        self.assertEqual(choosium.browser_window_classes(None, ["brave", "--incognito"]), [("brave", False), ("brave", True)])
+
+    def test_vivaldi_window_is_found_despite_its_declared_class(self):
+        clients = [
+            {"address": "0xwebapp", "class": "vivaldi-abcdef-Default", "focusHistoryID": 1},
+            {"address": "0xvivaldi", "class": "vivaldi-stable", "initialClass": "vivaldi-stable", "focusHistoryID": 3},
+            {"address": "0xthunderbird", "class": "org.mozilla.Thunderbird", "focusHistoryID": 0},
+        ]
+        patterns = choosium.browser_window_classes({"command": "/usr/bin/vivaldi-stable", "wmClass": "vivaldi"}, [])
+        with (
+            mock.patch.object(choosium, "_hyprctl_json", return_value=clients),
+            mock.patch.object(choosium, "_run", return_value=self._result("ok")) as run,
+        ):
+            self.assertTrue(choosium.focus_browser_window(patterns))
+
+        # The exact binary name wins over the more recently focused web-app window.
+        self.assertIn("address:0xvivaldi", run.call_args.args[0][-1])
+
+    def test_prefix_is_the_last_resort(self):
+        clients = [{"address": "0xbrowser", "class": "vivaldi-snapshot", "focusHistoryID": 2}]
+        with (
+            mock.patch.object(choosium, "_hyprctl_json", return_value=clients),
+            mock.patch.object(choosium, "_run", return_value=self._result("ok")) as run,
+        ):
+            self.assertTrue(choosium.focus_browser_window([("vivaldi", False), ("vivaldi", True)]))
+
+        self.assertIn("address:0xbrowser", run.call_args.args[0][-1])
 
     def test_focuses_the_most_recently_focused_matching_window(self):
         with (
             mock.patch.object(choosium, "_hyprctl_json", return_value=self.CLIENTS),
             mock.patch.object(choosium, "_run", return_value=self._result("ok\n")) as run,
         ):
-            self.assertTrue(choosium.focus_browser_window(["Google-chrome"]))
+            self.assertTrue(choosium.focus_browser_window([("Google-chrome", False)]))
 
         self.assertEqual(
             run.call_args.args[0],
@@ -587,7 +624,7 @@ class BrowserFocusTests(unittest.TestCase):
                 side_effect=[self._result("error: syntax", 7), self._result("ok")],
             ) as run,
         ):
-            self.assertTrue(choosium.focus_browser_window(["google-chrome"]))
+            self.assertTrue(choosium.focus_browser_window([("google-chrome", False)]))
 
         self.assertEqual(run.call_args.args[0], ["hyprctl", "dispatch", "focuswindow", "address:0xrecent"])
 
@@ -596,7 +633,7 @@ class BrowserFocusTests(unittest.TestCase):
             mock.patch.object(choosium, "_hyprctl_json", return_value=self.CLIENTS),
             mock.patch.object(choosium, "_run") as run,
         ):
-            self.assertFalse(choosium.focus_browser_window(["chrome"]))
+            self.assertFalse(choosium.focus_browser_window([("chrome", False)]))
 
         run.assert_not_called()
 
@@ -605,13 +642,13 @@ class BrowserFocusTests(unittest.TestCase):
             mock.patch.dict(os.environ, {"HYPRLAND_INSTANCE_SIGNATURE": ""}),
             mock.patch.object(choosium, "_hyprctl_json") as clients,
         ):
-            self.assertFalse(choosium.focus_browser_window(["google-chrome"]))
+            self.assertFalse(choosium.focus_browser_window([("google-chrome", False)]))
 
         clients.assert_not_called()
 
     def test_unavailable_hyprland_is_ignored(self):
         with mock.patch.object(choosium, "_hyprctl_json", return_value=None):
-            self.assertFalse(choosium.focus_browser_window(["google-chrome"]))
+            self.assertFalse(choosium.focus_browser_window([("google-chrome", False)]))
 
 
 class ClientDetectionTests(unittest.TestCase):

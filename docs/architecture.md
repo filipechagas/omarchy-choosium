@@ -73,8 +73,11 @@ IDs launch through `gtk-launch`; hand-written executable commands launch as a
 detached argument array.
 
 After launching a link under Hyprland, Choosium focuses the routed browser's
-most recently focused window, matched by the desktop entry's `StartupWMClass`
-or the command name. Hyprland 0.57 rejects activation requests without a valid
+most recently focused window. It tries exact window classes first (the
+desktop entry's `StartupWMClass`, the binary name, and the binary name without
+`-stable`), then that last name as a prefix: Vivaldi declares `vivaldi` while
+its windows are `vivaldi-stable`, and a bare prefix could pick one of its
+web-app windows. Hyprland 0.57 rejects activation requests without a valid
 input serial, so a browser that receives a link through Choosium can no longer
 raise itself; `omarchy-launch-browser` focuses the browser for the same reason.
 Focus is best effort: no matching window, no Hyprland, or a failed dispatch is

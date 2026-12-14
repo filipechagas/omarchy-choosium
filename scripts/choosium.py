@@ -1232,17 +1232,32 @@ def _private_desktop_command(browser: dict[str, Any], url: str) -> list[str]:
     return command
 
 
-def browser_window_classes(resolved: dict[str, Any] | None, command: list[str]) -> list[str]:
-    # The class the desktop entry declares, then the binary name as a guess at
-    # it (google-chrome-stable runs as google-chrome), like omarchy-launch-browser.
-    classes: list[str] = []
-    if resolved and resolved.get("wmClass"):
-        classes.append(resolved["wmClass"])
+def browser_window_classes(resolved: dict[str, Any] | None, command: list[str]) -> list[tuple[str, bool]]:
+    """Window classes to look for, in order, as (class, match as prefix).
+
+    The class the desktop entry declares can be wrong: vivaldi-stable.desktop
+    declares "vivaldi" while its windows are "vivaldi-stable". So exact names
+    come first (declared class, binary name, binary name without -stable), then
+    that last name as a prefix, as omarchy-launch-browser guesses. A prefix
+    alone could pick a browser's web-app window, such as vivaldi-<id>-Default.
+    """
     executable = resolved.get("command", "") if resolved else (command[0] if command else "")
-    guess = Path(executable).name.removesuffix("-stable") if executable else ""
-    if guess and guess.casefold() not in {name.casefold() for name in classes}:
-        classes.append(guess)
-    return classes
+    binary = Path(executable).name if executable else ""
+    guess = binary.removesuffix("-stable")
+    candidates = [
+        (resolved.get("wmClass", "") if resolved else "", False),
+        (binary, False),
+        (guess, False),
+        (guess, True),
+    ]
+    patterns: list[tuple[str, bool]] = []
+    seen: set[tuple[str, bool]] = set()
+    for name, prefix in candidates:
+        key = (name.casefold(), prefix)
+        if name and key not in seen:
+            seen.add(key)
+            patterns.append((name, prefix))
+    return patterns
 
 
 def _focus_dispatch(address: str) -> bool:
@@ -1261,7 +1276,7 @@ def _focus_dispatch(address: str) -> bool:
     return False
 
 
-def focus_browser_window(classes: list[str]) -> bool:
+def focus_browser_window(classes: list[tuple[str, bool]]) -> bool:
     """Bring the routed browser's most recently focused window forward.
 
     Hyprland 0.57 rejects activation requests that lack a valid input serial,
@@ -1277,11 +1292,11 @@ def focus_browser_window(classes: list[str]) -> bool:
         (client for client in clients if isinstance(client, dict) and isinstance(client.get("address"), str)),
         key=lambda client: client.get("focusHistoryID") if isinstance(client.get("focusHistoryID"), int) else 1 << 30,
     )
-    for wanted in classes:
+    for wanted, prefix in classes:
         key = wanted.casefold()
         for window in windows:
             names = {str(window.get("class") or "").casefold(), str(window.get("initialClass") or "").casefold()}
-            if key in names:
+            if any(name.startswith(key) if prefix else name == key for name in names if name):
                 return _focus_dispatch(window["address"])
     return False
 
