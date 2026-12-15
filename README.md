@@ -155,6 +155,8 @@ with its own flag: `--private-window` for Firefox-family browsers,
 agents panel opens its private sign-in window. When the plugin path contains
 spaces, the entry has to quote it and `omarchy-launch-browser` cannot use it.
 Updates rewrite an existing generated entry the next time the service starts.
+An entry you have customized is left alone; selecting **Set Choosium as your
+Default browser** replaces it.
 
 Choosium makes no network requests and has no telemetry. It reads local desktop
 entries, its TOML config, `/proc` as a fallback for source-app detection, and

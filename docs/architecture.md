@@ -72,8 +72,10 @@ patterns. The default destination is used after both passes. Installed desktop
 IDs launch through `gtk-launch`; hand-written executable commands launch as a
 detached argument array. `gtk-launch` cannot add arguments, so a private or
 profile launch runs the entry's Exec line directly, with the browser's private
-flag and `--profile-directory=<profile>` in front of the link. A profile
-replaces any `--profile-directory` already in the Exec line or command.
+flag and `--profile-directory=<profile>` in front of the link, and in front of
+any `--` option terminator, after which the browser reads every argument as a
+link. A profile replaces any `--profile-directory` already in the Exec line or
+command.
 
 Only the `status` operation reads Chromium `Local State` files to list
 profiles, so routing a link never parses them. Focus after launch matches
@@ -94,7 +96,11 @@ ignored.
 
 ## XDG Integration
 
-Choosium writes a user desktop entry under `XDG_DATA_HOME`. It updates existing
+Choosium writes a user desktop entry under `XDG_DATA_HOME`. When the service
+starts, it rewrites that entry only if it is one Choosium generated: earlier
+versions differ only in the Exec line, so every other line must match and Exec
+must still run a `choosium.py` helper's `open %u`. A customized entry is kept
+until the user selects the default-browser action again. It updates existing
 HTTP, HTTPS, and HTML overrides in the active desktops' user-specific
 `XDG_CONFIG_HOME/<desktop>-mimeapps.list` files before calling `xdg-settings`:
 these overrides take precedence over the general defaults and otherwise cause

@@ -842,15 +842,39 @@ def ensure_desktop_entry() -> None:
         _run([updater, str(desktop_entry_path().parent)], timeout=4.0)
 
 
+def is_generated_desktop_entry(content: str, helper_path: Path) -> bool:
+    """Whether an entry is one Choosium wrote, in this version or an earlier one.
+
+    Versions differ only in the Exec line, so every other line must match and
+    Exec must still run a choosium.py helper's `open %u`. Anything else is a
+    user's own edit.
+    """
+    expected = desktop_entry_content(helper_path).split("\n")
+    actual = content.split("\n")
+    if len(actual) != len(expected):
+        return False
+    for wanted, found in zip(expected, actual):
+        if wanted.startswith("Exec="):
+            if not (found.startswith("Exec=") and "choosium.py" in found and found.endswith(" open %u")):
+                return False
+        elif found != wanted:
+            return False
+    return True
+
+
 def refresh_desktop_entry() -> None:
     # Updates rewrite an entry that an earlier version generated, so a changed
     # launch line takes effect without setting Choosium as the default again.
+    # An entry the user customized is left alone.
     path = desktop_entry_path()
     helper_path = Path(__file__).resolve()
     try:
         if path.is_symlink() or not path.is_file():
             return
-        if path.read_text(encoding="utf-8", errors="replace") == desktop_entry_content(helper_path):
+        content = path.read_text(encoding="utf-8", errors="replace")
+        if content == desktop_entry_content(helper_path):
+            return
+        if not is_generated_desktop_entry(content, helper_path):
             return
         ensure_desktop_entry()
     except (OSError, ChoosiumError):
@@ -1345,6 +1369,20 @@ def _is_profile_argument(argument: str) -> bool:
     return argument.startswith(PROFILE_FLAG + "=")
 
 
+def _with_link(command: list[str], flags: list[str], url: str, link_index: int) -> list[str]:
+    """Put the link at link_index and the flags in front of it.
+
+    The flags must also come before a `--` option terminator: everything after
+    it is a link, so a private flag there would open an ordinary window.
+    """
+    result = list(command)
+    if url:
+        result.insert(link_index, url)
+    flag_index = min(result.index("--"), link_index) if "--" in result else link_index
+    result[flag_index:flag_index] = flags
+    return result
+
+
 def _desktop_command(browser: dict[str, Any], url: str, flags: list[str]) -> list[str]:
     # gtk-launch cannot add arguments, so a private or profile launch runs the
     # entry's Exec line directly with the extra flags in front of the link.
@@ -1353,23 +1391,19 @@ def _desktop_command(browser: dict[str, Any], url: str, flags: list[str]) -> lis
     except ValueError as error:
         raise ChoosiumError("browser-invalid", "The browser's launch command is not valid") from error
     replaces_profile = any(_is_profile_argument(flag) for flag in flags)
-    links = flags + ([url] if url else [])
     command: list[str] = []
-    placed = False
+    link_index = -1
     for token in tokens:
         if replaces_profile and _is_profile_argument(token):
             continue
         if token in {"%u", "%U", "%f", "%F"}:
-            if not placed:
-                command.extend(links)
-                placed = True
+            if link_index < 0:
+                link_index = len(command)
         elif re.fullmatch(r"%[a-zA-Z]", token):
             continue
         else:
             command.append(token.replace("%%", "%"))
-    if not placed:
-        command.extend(links)
-    return command
+    return _with_link(command, flags, url, link_index if link_index >= 0 else len(command))
 
 
 def browser_window_classes(resolved: dict[str, Any] | None, command: list[str]) -> list[tuple[str, bool]]:
@@ -1480,11 +1514,10 @@ def launch_browser(identifier: str, url: str, *, private: bool = False, profile:
         profile = _supported_profile(profile, command[0])
         if profile:
             command = [argument for argument in command if not _is_profile_argument(argument)]
-            command.extend(launch_flags(command[0], profile=profile))
-        if private and not PRIVATE_FLAGS.intersection(command):
-            command.append(private_flag(command[0]))
-        if url:
-            command.append(url)
+        options = command[: command.index("--")] if "--" in command else command
+        add_private = private and not PRIVATE_FLAGS.intersection(options)
+        flags = launch_flags(command[0], profile=profile, private=add_private)
+        command = _with_link(command, flags, url, len(command))
 
     try:
         subprocess.Popen(

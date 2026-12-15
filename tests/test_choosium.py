@@ -339,6 +339,44 @@ class RoutingTests(unittest.TestCase):
             ["env", "GDK_SCALE=1", "/usr/bin/vivaldi-stable", "--profile-directory=Work", "--incognito", "https://example.com"],
         )
 
+    def test_private_and_profile_flags_go_before_an_option_terminator(self):
+        browser = {
+            "desktopId": "google-chrome.desktop",
+            "value": "google-chrome.desktop",
+            "label": "Google Chrome",
+            "command": "/usr/bin/google-chrome-stable",
+            "exec": "/usr/bin/google-chrome-stable --new-window -- %U",
+        }
+        with (
+            mock.patch.object(choosium, "discover_browsers", return_value=[browser]),
+            mock.patch.object(choosium.shutil, "which", return_value="/usr/bin/chromium"),
+            mock.patch.object(choosium.subprocess, "Popen") as popen,
+        ):
+            choosium.launch_browser("google-chrome.desktop", "https://a.test", private=True, profile="Work")
+            desktop = popen.call_args.args[0]
+            choosium.launch_browser("google-chrome.desktop", "", private=True)
+            without_link = popen.call_args.args[0]
+            choosium.launch_browser("chromium --new-window -- --incognito", "https://a.test", private=True, profile="Work")
+            custom = popen.call_args.args[0]
+
+        self.assertEqual(
+            desktop,
+            [
+                "/usr/bin/google-chrome-stable",
+                "--new-window",
+                "--profile-directory=Work",
+                "--incognito",
+                "--",
+                "https://a.test",
+            ],
+        )
+        self.assertEqual(without_link, ["/usr/bin/google-chrome-stable", "--new-window", "--incognito", "--"])
+        # A private flag after `--` is a link, not an option, so one is still added.
+        self.assertEqual(
+            custom,
+            ["chromium", "--new-window", "--profile-directory=Work", "--incognito", "--", "--incognito", "https://a.test"],
+        )
+
     def test_private_custom_command_gets_one_private_flag(self):
         with (
             mock.patch.object(choosium, "discover_browsers", return_value=[]),
@@ -1088,19 +1126,45 @@ class DesktopIntegrationTests(unittest.TestCase):
         self.assertEqual(line, '"/home/me/My Plugins/\\\\$x/choosium.py" open %u')
 
     def test_status_rewrites_an_outdated_generated_entry(self):
+        helper = Path(choosium.__file__).resolve()
+        # An earlier version launched the helper through env from another plugin path.
+        outdated = choosium.desktop_entry_content(helper).replace(
+            f"Exec={choosium.desktop_exec_line(helper)}",
+            "Exec=/usr/bin/env python3 /old/plugin/scripts/choosium.py open %u",
+        )
+        self.assertNotEqual(outdated, choosium.desktop_entry_content(helper))
         with tempfile.TemporaryDirectory() as directory:
             entry = Path(directory) / choosium.DESKTOP_ID
-            entry.write_text("[Desktop Entry]\nExec=/usr/bin/env python3 old open %u\n", encoding="utf-8")
+            entry.write_text(outdated, encoding="utf-8")
             with (
                 mock.patch.object(choosium, "desktop_entry_path", return_value=entry),
                 mock.patch.object(choosium.shutil, "which", return_value=None),
             ):
                 choosium.refresh_desktop_entry()
 
-            self.assertEqual(
-                entry.read_text(encoding="utf-8"),
-                choosium.desktop_entry_content(Path(choosium.__file__).resolve()),
-            )
+            self.assertEqual(entry.read_text(encoding="utf-8"), choosium.desktop_entry_content(helper))
+
+    def test_status_keeps_a_customized_entry(self):
+        helper = Path(choosium.__file__).resolve()
+        generated = choosium.desktop_entry_content(helper)
+        customized = [
+            generated.replace("Icon=web-browser", "Icon=my-router"),
+            generated.replace("NoDisplay=true\n", "NoDisplay=true\nX-Note=mine\n"),
+            generated.replace(f"Exec={choosium.desktop_exec_line(helper)}", "Exec=/usr/local/bin/my-router %u"),
+            "[Desktop Entry]\nExec=/usr/bin/env python3 old open %u\n",
+        ]
+        for content in customized:
+            with self.subTest(content), tempfile.TemporaryDirectory() as directory:
+                entry = Path(directory) / choosium.DESKTOP_ID
+                entry.write_text(content, encoding="utf-8")
+                with (
+                    mock.patch.object(choosium, "desktop_entry_path", return_value=entry),
+                    mock.patch.object(choosium, "ensure_desktop_entry") as ensure,
+                ):
+                    choosium.refresh_desktop_entry()
+
+                ensure.assert_not_called()
+                self.assertEqual(entry.read_text(encoding="utf-8"), content)
 
     def test_status_does_not_create_a_missing_entry(self):
         with tempfile.TemporaryDirectory() as directory:
