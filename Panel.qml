@@ -20,6 +20,7 @@ Ui.Panel {
   property string page: "dashboard"
   property var rules: []
   property string fallbackBrowser: ""
+  property string fallbackProfile: ""
   property bool busy: false
   property string pendingRequestId: ""
   property string pendingAction: ""
@@ -32,6 +33,7 @@ Ui.Panel {
   property string editorRevision: ""
   property string editorName: ""
   property string editorBrowser: ""
+  property string editorProfile: ""
   property var editorClients: []
   property var editorDomains: []
   property string editorClientDraft: ""
@@ -94,6 +96,7 @@ Ui.Panel {
   function syncFromService() {
     if (!service || !service.config) return
     fallbackBrowser = String(service.config.default && service.config.default.browser || "")
+    fallbackProfile = String(service.config.default && service.config.default.profile || "")
     rules = Model.cloneRules(service.config.rules)
   }
 
@@ -116,9 +119,11 @@ Ui.Panel {
     var revision = expectedRevision === undefined
       ? (service ? String(service.revision || "") : "")
       : String(expectedRevision)
+    var defaults = { browser: String(nextFallback || "") }
+    if (fallbackProfile) defaults.profile = fallbackProfile
     return requestOperation("save", {
       config: {
-        default: { browser: String(nextFallback || "") },
+        default: defaults,
         rules: Model.cloneRules(nextRules)
       },
       expectedRevision: revision
@@ -129,7 +134,23 @@ Ui.Panel {
     var selected = String(value || "")
     if (!selected || selected === fallbackBrowser || busy) return
     fallbackBrowser = selected
+    // A profile belongs to the browser it was chosen for.
+    fallbackProfile = ""
     persist(selected, rules, "fallback")
+  }
+
+  function changeFallbackProfile(value) {
+    var selected = String(value || "")
+    if (selected === fallbackProfile || busy) return
+    fallbackProfile = selected
+    persist(fallbackBrowser, rules, "fallback")
+  }
+
+  function changeEditorBrowser(value) {
+    var selected = String(value || "")
+    if (selected === editorBrowser) return
+    editorBrowser = selected
+    editorProfile = ""
   }
 
   function focusRuleName() {
@@ -147,6 +168,7 @@ Ui.Panel {
     editorRevision = service ? String(service.revision || "") : ""
     editorName = ""
     editorBrowser = fallbackBrowser
+    editorProfile = fallbackProfile
     editorClients = []
     editorDomains = []
     editorClientDraft = ""
@@ -164,6 +186,7 @@ Ui.Panel {
     editorRevision = service ? String(service.revision || "") : ""
     editorName = String(rule.name || "")
     editorBrowser = String(rule.browser || fallbackBrowser)
+    editorProfile = String(rule.browser ? rule.profile || "" : fallbackProfile)
     editorClients = Model.uniqueStrings(rule.clients)
     editorDomains = Model.uniqueStrings(rule.url)
     editorClientDraft = ""
@@ -217,6 +240,7 @@ Ui.Panel {
     var candidate = {
       name: editorName,
       browser: editorBrowser,
+      profile: editorProfile,
       clients: editorClients,
       url: editorDomains
     }
@@ -601,6 +625,18 @@ Ui.Panel {
                   onChanged: function(value) { root.changeFallback(value) }
                 }
 
+                BrowserChoices {
+                  readonly property var profileChoices:
+                    Model.profileOptions(root.fallbackBrowser, root.fallbackProfile, root.browsers)
+                  visible: profileChoices.length > 0
+                  width: parent.width
+                  enabled: !root.busy
+                  label: "PROFILE"
+                  value: root.fallbackProfile
+                  options: profileChoices
+                  onChanged: function(value) { root.changeFallbackProfile(value) }
+                }
+
                 Flow {
                   width: parent.width
                   height: childrenRect.height
@@ -939,7 +975,19 @@ Ui.Panel {
         label: "OPEN IN"
         value: root.editorBrowser
         options: root.browsers
-        onChanged: function(value) { root.editorBrowser = value }
+        onChanged: function(value) { root.changeEditorBrowser(value) }
+      }
+
+      BrowserChoices {
+        readonly property var profileChoices:
+          Model.profileOptions(root.editorBrowser, root.editorProfile, root.browsers)
+        visible: profileChoices.length > 0
+        width: parent.width
+        enabled: !root.busy
+        label: "PROFILE"
+        value: root.editorProfile
+        options: profileChoices
+        onChanged: function(value) { root.editorProfile = value }
       }
 
       Ui.PanelSeparator {
@@ -2208,7 +2256,7 @@ Ui.Panel {
           anchors.right: parent.right
           anchors.verticalCenter: parent.verticalCenter
           width: Math.min(implicitWidth, parent.width * 0.45)
-          text: "→  " + Model.browserLabel(card.rule.browser, root.browsers)
+          text: "→  " + Model.destinationLabel(card.rule.browser, card.rule.profile, root.browsers)
           textFormat: Text.PlainText
           color: root.accent
           font.family: root.fontFamily

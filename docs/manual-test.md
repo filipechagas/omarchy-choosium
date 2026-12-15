@@ -20,6 +20,8 @@ export CHOOSIUM_CONFIG="$(mktemp -d)/config.toml"
 
 - [ ] Every installed visible browser appears once with its executable name.
 - [ ] Changing the unmatched-link destination persists after reopening.
+- [ ] A Chromium-family destination shows a **Profile** picker listing its profiles by name; Firefox-family destinations do not.
+- [ ] Choosing another destination browser resets the profile to **Last used**.
 - [ ] **Set Choosium as your Default browser** makes Choosium the default.
 - [ ] The default-browser action is hidden while Choosium is active.
 - [ ] Changing only one web default makes the default-browser action reappear.
@@ -51,6 +53,8 @@ export CHOOSIUM_CONFIG="$(mktemp -d)/config.toml"
 - [ ] An app route wins when the URL also matches a website route.
 - [ ] Earlier rules win when partial app patterns overlap.
 - [ ] An unmatched link reaches the configured default destination.
+- [ ] With a default profile set, an unmatched link opens in that profile while another profile of the same browser is open.
+- [ ] A route with a profile opens its links in that profile.
 - [ ] A browser already running receives the link without a duplicate profile.
 - [ ] `omarchy-launch-browser https://example.com` opens the link in the routed browser.
 - [ ] `omarchy-launch-browser --private https://example.com` opens a private window in the routed browser.

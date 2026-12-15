@@ -46,7 +46,8 @@ Choosium appears in the right side of the bar. Its plugin ID is
 ## Setup
 
 1. Open Choosium from the bar.
-2. Choose the browser that should receive links when no route matches.
+2. Choose the browser that should receive links when no route matches. For
+   Chromium-family browsers you can also pick a profile.
 3. Select **Set Choosium as your Default browser**.
 4. Select **Add route** to configure app or website routing.
 
@@ -85,11 +86,13 @@ Choosium stores its configuration at
 version = 1
 
 [default]
-browser = "chromium.desktop"
+browser = "google-chrome.desktop"
+profile = "Profile 1"
 
 [[rules]]
 name = "Work chat"
 browser = "google-chrome.desktop"
+profile = "Default"
 clients = ["slack", "teams"]
 url = []
 
@@ -104,6 +107,20 @@ Browser values written by the UI are XDG desktop IDs. A hand-edited config may
 also use an executable command, including command-line arguments. Choosium
 launches argument arrays directly and never evaluates them through a shell.
 Command arguments are preserved exactly.
+
+### Browser Profiles
+
+`profile` is optional, both under `[default]` and on any route. It is the
+profile's directory name, such as `Default` or `Profile 1`, and Choosium passes
+it as `--profile-directory=<profile>`. Leave it out and the browser picks its
+last-used profile.
+
+Profiles work with Chromium-family browsers: Google Chrome, Chromium, Brave,
+Microsoft Edge, and Vivaldi. The panel lists each browser's profiles by name,
+read from the `Local State` file in its user data directory, or from the
+directory set with `--user-data-dir` in its desktop entry. If a hand-edited
+profile is set on a browser that does not support profiles, Choosium opens the
+link without it and shows a notification.
 
 Use `CHOOSIUM_CONFIG=/path/to/config.toml` to override the config path for a
 specific invocation.

@@ -26,6 +26,56 @@ function browserLabel(identifier, browsers) {
   return plainText(value) || "Not configured"
 }
 
+function browserProfiles(identifier, browsers) {
+  var value = String(identifier || "")
+  var options = asArray(browsers)
+  for (var i = 0; i < options.length; i++) {
+    if (String(options[i].value || options[i].desktopId || "") === value)
+      return asArray(options[i].profiles)
+  }
+  return []
+}
+
+// Choices for the profile picker: the browser's own default first, then its
+// profiles. A configured profile the browser no longer lists stays visible.
+function profileOptions(identifier, profile, browsers) {
+  var profiles = browserProfiles(identifier, browsers)
+  var selected = String(profile || "")
+  if (profiles.length === 0 && !selected) return []
+  var result = [{ value: "", label: "Last used", description: "Let the browser pick its profile" }]
+  var found = false
+  for (var i = 0; i < profiles.length; i++) {
+    var directory = String(profiles[i].value || "")
+    if (!directory) continue
+    if (directory === selected) found = true
+    result.push({
+      value: directory,
+      label: plainText(profiles[i].label || directory),
+      description: plainText(profiles[i].description || directory)
+    })
+  }
+  if (selected && !found)
+    result.push({ value: selected, label: plainText(selected), description: "Configured profile" })
+  return result
+}
+
+function profileLabel(identifier, profile, browsers) {
+  var selected = String(profile || "")
+  if (!selected) return ""
+  var profiles = browserProfiles(identifier, browsers)
+  for (var i = 0; i < profiles.length; i++) {
+    if (String(profiles[i].value || "") === selected)
+      return plainText(profiles[i].label || selected)
+  }
+  return plainText(selected)
+}
+
+function destinationLabel(identifier, profile, browsers) {
+  var browser = browserLabel(identifier, browsers)
+  var name = profileLabel(identifier, profile, browsers)
+  return name ? browser + " · " + name : browser
+}
+
 function plainText(value) {
   return String(value || "").replace(/[<>]/g, " ").replace(/\s+/g, " ").trim()
 }
@@ -140,6 +190,8 @@ function upsertRule(rules, index, rule) {
     clients: uniqueStrings(rule.clients),
     url: uniqueStrings(rule.url).map(cleanDomain).filter(function(value) { return value !== "" })
   }
+  var profile = String(rule.profile || "").trim()
+  if (profile) normalized.profile = profile
   if (index >= 0 && index < result.length) result[index] = normalized
   else result.push(normalized)
   return result
@@ -175,11 +227,15 @@ if (typeof module !== "undefined") {
   module.exports = {
     addUnique: addUnique,
     browserLabel: browserLabel,
+    browserProfiles: browserProfiles,
     cleanDomain: cleanDomain,
     cloneRules: cloneRules,
+    destinationLabel: destinationLabel,
     moveRule: moveRule,
     optionsForValues: optionsForValues,
     plainText: plainText,
+    profileLabel: profileLabel,
+    profileOptions: profileOptions,
     removeRule: removeRule,
     removeValue: removeValue,
     ruleError: ruleError,

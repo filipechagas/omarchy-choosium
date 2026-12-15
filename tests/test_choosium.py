@@ -67,6 +67,39 @@ url = ["github.com"]
         self.assertEqual([rule["name"] for rule in parsed["rules"]], ["Chat", "Code"])
         self.assertEqual(parsed["rules"][1]["url"], ["github.com"])
 
+    def test_profiles_round_trip_and_are_omitted_when_unset(self):
+        original = {
+            "default": {"browser": "google-chrome.desktop", "profile": "Profile 1"},
+            "rules": [
+                {
+                    "name": "Work",
+                    "browser": "google-chrome.desktop",
+                    "profile": "Default",
+                    "clients": ["slack"],
+                    "url": [],
+                },
+                {"name": "Code", "browser": "firefox.desktop", "profile": "  ", "clients": [], "url": ["github.com"]},
+            ],
+        }
+
+        text = choosium.serialize_config(original)
+        parsed, _ = choosium.parse_config(text)
+
+        self.assertIn('profile = "Profile 1"', text)
+        self.assertEqual(parsed["default"], {"browser": "google-chrome.desktop", "profile": "Profile 1"})
+        self.assertEqual(parsed["rules"][0]["profile"], "Default")
+        self.assertNotIn("profile", parsed["rules"][1])
+        self.assertEqual(text.count("profile ="), 2)
+
+    def test_rejects_profiles_that_are_not_a_directory_name(self):
+        for profile in ("../Default", "a/b", "--incognito", "..", 7):
+            with self.subTest(profile):
+                with self.assertRaises(choosium.ChoosiumError):
+                    choosium.normalize_config(
+                        {"default": {"browser": "chromium.desktop", "profile": profile}, "rules": []},
+                        strict=True,
+                    )
+
     def test_normalizes_domains_from_full_urls(self):
         self.assertEqual(choosium.normalize_domain("https://Docs.Example.com/path?q=1"), "docs.example.com")
         self.assertEqual(choosium.normalize_domain("*.Example.com"), "example.com")
@@ -379,6 +412,91 @@ class RoutingTests(unittest.TestCase):
 
         self.focus.assert_not_called()
 
+    def test_routes_carry_their_profile(self):
+        config = {
+            "default": {"browser": "google-chrome.desktop", "profile": "Profile 1"},
+            "rules": [
+                {"name": "Work", "browser": "google-chrome.desktop", "profile": "Default", "clients": ["slack"], "url": []},
+                {"name": "Code", "browser": "firefox.desktop", "clients": [], "url": ["github.com"]},
+            ],
+        }
+
+        self.assertEqual(choosium.choose_browser(config, "https://a.test", "slack")["profile"], "Default")
+        self.assertEqual(choosium.choose_browser(config, "https://github.com", "foot")["profile"], "")
+        self.assertEqual(choosium.choose_browser(config, "https://a.test", "foot")["profile"], "Profile 1")
+
+    def _chrome(self, exec_line="/usr/bin/google-chrome-stable %U"):
+        return {
+            "desktopId": "google-chrome.desktop",
+            "value": "google-chrome.desktop",
+            "label": "Google Chrome",
+            "command": "/usr/bin/google-chrome-stable",
+            "exec": exec_line,
+            "wmClass": "Google-chrome",
+        }
+
+    def test_profile_launch_runs_the_entry_with_the_profile_directory(self):
+        with (
+            mock.patch.object(choosium, "discover_browsers", return_value=[self._chrome()]),
+            mock.patch.object(choosium.subprocess, "Popen") as popen,
+        ):
+            choosium.launch_browser("google-chrome.desktop", "https://example.com", profile="Profile 1")
+            plain = popen.call_args.args[0]
+            choosium.launch_browser("google-chrome.desktop", "https://example.com", private=True, profile="Profile 1")
+            private = popen.call_args.args[0]
+
+        self.assertEqual(
+            plain, ["/usr/bin/google-chrome-stable", "--profile-directory=Profile 1", "https://example.com"]
+        )
+        self.assertEqual(
+            private,
+            ["/usr/bin/google-chrome-stable", "--profile-directory=Profile 1", "--incognito", "https://example.com"],
+        )
+        self.focus.assert_called_with(
+            [("Google-chrome", False), ("google-chrome-stable", False), ("google-chrome", True)]
+        )
+
+    def test_profile_replaces_one_already_in_the_entry(self):
+        browser = self._chrome("/usr/bin/google-chrome-stable --profile-directory=Default %U")
+        with (
+            mock.patch.object(choosium, "discover_browsers", return_value=[browser]),
+            mock.patch.object(choosium.subprocess, "Popen") as popen,
+        ):
+            choosium.launch_browser("google-chrome.desktop", "", profile="Profile 1")
+
+        self.assertEqual(popen.call_args.args[0], ["/usr/bin/google-chrome-stable", "--profile-directory=Profile 1"])
+
+    def test_custom_command_gets_the_profile_directory(self):
+        with (
+            mock.patch.object(choosium, "discover_browsers", return_value=[]),
+            mock.patch.object(choosium.shutil, "which", return_value="/usr/bin/chromium"),
+            mock.patch.object(choosium.subprocess, "Popen") as popen,
+        ):
+            choosium.launch_browser("chromium --profile-directory=Old --new-window", "https://a.test", profile="Work")
+
+        self.assertEqual(
+            popen.call_args.args[0], ["chromium", "--new-window", "--profile-directory=Work", "https://a.test"]
+        )
+
+    def test_profile_on_a_browser_without_profiles_opens_the_link_and_notifies(self):
+        browser = {
+            "desktopId": "firefox.desktop",
+            "value": "firefox.desktop",
+            "label": "Firefox",
+            "command": "/usr/lib/firefox/firefox",
+            "exec": "/usr/lib/firefox/firefox %u",
+        }
+        with (
+            mock.patch.object(choosium, "discover_browsers", return_value=[browser]),
+            mock.patch.object(choosium.shutil, "which", return_value="/usr/bin/gtk-launch"),
+            mock.patch.object(choosium, "_notify_error") as notify,
+            mock.patch.object(choosium.subprocess, "Popen") as popen,
+        ):
+            choosium.launch_browser("firefox.desktop", "https://a.test", profile="Work")
+
+        self.assertEqual(popen.call_args.args[0], ["/usr/bin/gtk-launch", "firefox.desktop", "https://a.test"])
+        notify.assert_called_once()
+
     def test_client_routes_apply_without_a_link(self):
         route = choosium.choose_browser(self.config, "", "Slack")
         self.assertEqual(route["browser"], "google-chrome.desktop")
@@ -476,6 +594,50 @@ class DiscoveryTests(unittest.TestCase):
         self.assertEqual(projected["default"]["browser"], "chromium.desktop")
         self.assertEqual(projected["rules"][0]["browser"], "chromium.desktop")
         self.assertEqual(config["default"]["browser"], "chromium")
+
+    def _local_state(self, directory: Path, info_cache) -> None:
+        directory.mkdir(parents=True)
+        (directory / "Local State").write_text(
+            json.dumps({"profile": {"info_cache": info_cache}}), encoding="utf-8"
+        )
+
+    def test_chromium_profiles_are_read_from_local_state_in_profile_order(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config_home = Path(directory)
+            self._local_state(
+                config_home / "google-chrome",
+                {
+                    "Profile 10": {"name": "Ten"},
+                    "Profile 2": {"name": "Two"},
+                    "Default": {"name": "Work <b>"},
+                    "Profile 1": {"name": ""},
+                    "../escape": {"name": "Bad"},
+                },
+            )
+            with mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": str(config_home)}):
+                profiles = choosium.browser_profiles("/usr/bin/google-chrome-stable")
+                firefox = choosium.browser_profiles("/usr/lib/firefox/firefox")
+                missing = choosium.browser_profiles("chromium")
+
+        self.assertEqual(
+            profiles,
+            [
+                {"value": "Default", "label": "Work b", "description": "Default"},
+                {"value": "Profile 1", "label": "Profile 1", "description": "Profile 1"},
+                {"value": "Profile 2", "label": "Two", "description": "Profile 2"},
+                {"value": "Profile 10", "label": "Ten", "description": "Profile 10"},
+            ],
+        )
+        self.assertEqual(firefox, [])
+        self.assertEqual(missing, [])
+
+    def test_user_data_dir_in_the_entry_selects_where_profiles_are_read(self):
+        with tempfile.TemporaryDirectory() as directory:
+            data_dir = Path(directory) / "custom"
+            self._local_state(data_dir, {"Default": {"name": "Custom"}})
+            profiles = choosium.browser_profiles("chromium", f"chromium --user-data-dir={data_dir} %U")
+
+        self.assertEqual([profile["label"] for profile in profiles], ["Custom"])
 
     def test_xdg_paths_ignore_relative_values_and_empty_data_dirs(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1305,7 +1467,7 @@ class BrowserInvocationTests(unittest.TestCase):
         status, launch = self.run_main(["--incognito", "https://claude.ai/oauth/authorize"])
 
         self.assertEqual(status, 0)
-        launch.assert_called_once_with("chromium.desktop", "https://claude.ai/oauth/authorize", private=True)
+        launch.assert_called_once_with("chromium.desktop", "https://claude.ai/oauth/authorize", private=True, profile="")
 
     def test_bare_link_and_open_operation_are_routed_normally(self):
         for arguments in (["https://example.com"], ["open", "https://example.com"]):
@@ -1313,13 +1475,27 @@ class BrowserInvocationTests(unittest.TestCase):
                 status, launch = self.run_main(arguments)
 
                 self.assertEqual(status, 0)
-                launch.assert_called_once_with("chromium.desktop", "https://example.com", private=False)
+                launch.assert_called_once_with("chromium.desktop", "https://example.com", private=False, profile="")
 
     def test_no_arguments_opens_the_default_browser(self):
         status, launch = self.run_main([])
 
         self.assertEqual(status, 0)
-        launch.assert_called_once_with("chromium.desktop", "", private=False)
+        launch.assert_called_once_with("chromium.desktop", "", private=False, profile="")
+
+    def test_default_profile_is_passed_to_the_launch(self):
+        config = {"default": {"browser": "google-chrome.desktop", "profile": "Profile 1"}, "rules": []}
+        with (
+            mock.patch.object(choosium, "load_effective_config", return_value=(config, None, False, "")),
+            mock.patch.object(choosium, "detect_client", return_value=""),
+            mock.patch.object(choosium, "launch_browser") as launch,
+        ):
+            status = choosium.main(["https://example.com"])
+
+        self.assertEqual(status, 0)
+        launch.assert_called_once_with(
+            "google-chrome.desktop", "https://example.com", private=False, profile="Profile 1"
+        )
 
     def test_help_answers_without_reading_stdin(self):
         result = subprocess.run(

@@ -70,7 +70,16 @@ background process opens its link.
 Routing performs two ordered passes: all app patterns first, then all website
 patterns. The default destination is used after both passes. Installed desktop
 IDs launch through `gtk-launch`; hand-written executable commands launch as a
-detached argument array.
+detached argument array. `gtk-launch` cannot add arguments, so a private or
+profile launch runs the entry's Exec line directly, with the browser's private
+flag and `--profile-directory=<profile>` in front of the link. A profile
+replaces any `--profile-directory` already in the Exec line or command.
+
+Only the `status` operation reads Chromium `Local State` files to list
+profiles, so routing a link never parses them. Focus after launch matches
+window classes only, and every profile of a browser shares one class, so the
+focused window may belong to a different profile than the one that received the
+link.
 
 After launching a link under Hyprland, Choosium focuses the routed browser's
 most recently focused window. It tries exact window classes first (the

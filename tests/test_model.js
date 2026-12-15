@@ -21,6 +21,38 @@ test("upsertRule normalizes values without mutating the source", () => {
   })
 })
 
+test("upsertRule keeps a profile only when one is chosen", () => {
+  const base = { name: "Work", browser: "google-chrome.desktop", clients: ["slack"], url: [] }
+  assert.equal(Model.upsertRule([], -1, { ...base, profile: " Profile 1 " })[0].profile, "Profile 1")
+  assert.equal("profile" in Model.upsertRule([], -1, { ...base, profile: "" })[0], false)
+})
+
+test("profile choices start with the browser's own pick and keep unknown profiles", () => {
+  const browsers = [
+    {
+      value: "google-chrome.desktop",
+      label: "Google Chrome",
+      profiles: [
+        { value: "Default", label: "Work", description: "Default" },
+        { value: "Profile 1", label: "Personal", description: "Profile 1" }
+      ]
+    },
+    { value: "firefox.desktop", label: "Firefox", profiles: [] }
+  ]
+
+  assert.deepEqual(
+    Model.profileOptions("google-chrome.desktop", "", browsers).map(option => option.value),
+    ["", "Default", "Profile 1"]
+  )
+  assert.deepEqual(
+    Model.profileOptions("google-chrome.desktop", "Profile 9", browsers).map(option => option.value),
+    ["", "Default", "Profile 1", "Profile 9"]
+  )
+  assert.deepEqual(Model.profileOptions("firefox.desktop", "", browsers), [])
+  assert.equal(Model.destinationLabel("google-chrome.desktop", "Profile 1", browsers), "Google Chrome · Personal")
+  assert.equal(Model.destinationLabel("google-chrome.desktop", "", browsers), "Google Chrome")
+})
+
 test("moveRule keeps ordered routing deterministic", () => {
   const rules = [{ name: "one" }, { name: "two" }, { name: "three" }]
   assert.deepEqual(Model.moveRule(rules, 2, -1).map(rule => rule.name), ["one", "three", "two"])

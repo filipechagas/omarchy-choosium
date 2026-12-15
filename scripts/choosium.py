@@ -113,6 +113,30 @@ FIREFOX_FAMILY_COMMANDS = {
     "zen",
     "zen-browser",
 }
+# Chromium-family browsers keep their profiles under one user data directory
+# (relative to XDG_CONFIG_HOME) and select one with --profile-directory.
+CHROMIUM_USER_DATA_DIRS = {
+    "brave": "BraveSoftware/Brave-Browser",
+    "brave-browser": "BraveSoftware/Brave-Browser",
+    "brave-browser-stable": "BraveSoftware/Brave-Browser",
+    "brave-browser-beta": "BraveSoftware/Brave-Browser-Beta",
+    "brave-browser-nightly": "BraveSoftware/Brave-Browser-Nightly",
+    "chromium": "chromium",
+    "chromium-browser": "chromium",
+    "google-chrome": "google-chrome",
+    "google-chrome-stable": "google-chrome",
+    "google-chrome-beta": "google-chrome-beta",
+    "google-chrome-unstable": "google-chrome-unstable",
+    "microsoft-edge": "microsoft-edge",
+    "microsoft-edge-stable": "microsoft-edge",
+    "microsoft-edge-beta": "microsoft-edge-beta",
+    "microsoft-edge-dev": "microsoft-edge-dev",
+    "vivaldi": "vivaldi",
+    "vivaldi-stable": "vivaldi",
+    "vivaldi-snapshot": "vivaldi-snapshot",
+}
+PROFILE_FLAG = "--profile-directory"
+MAX_LOCAL_STATE_BYTES = 16 * 1024 * 1024
 OPERATIONS = {
     "open",
     "status",
@@ -221,6 +245,23 @@ def normalize_domain(value: Any) -> str:
     return host
 
 
+def normalize_profile(value: Any, label: str) -> str:
+    """An optional browser profile directory, such as "Default" or "Profile 1"."""
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return ""
+    profile = _clean_text(value, label, 255)
+    if profile in {".", ".."} or "/" in profile or "\\" in profile or profile.startswith("-"):
+        raise ChoosiumError("config-invalid", f"{label} is not valid")
+    return profile
+
+
+def _with_profile(table: dict[str, Any], profile: str) -> dict[str, Any]:
+    # The key is written only when set, so configs without profiles keep their shape.
+    if profile:
+        table["profile"] = profile
+    return table
+
+
 def _string_list(value: Any, label: str, *, domains: bool = False) -> list[str]:
     if value is None:
         return []
@@ -250,6 +291,7 @@ def normalize_config(value: Any, *, strict: bool) -> dict[str, Any]:
         raise ChoosiumError("config-invalid", "[default] must be a table")
     browser = default_value.get("browser", DEFAULT_BROWSER)
     browser = _clean_text(browser, "Default browser", 512)
+    profile = normalize_profile(default_value.get("profile"), "Default browser profile")
 
     raw_rules = value.get("rules", [])
     if not isinstance(raw_rules, list):
@@ -275,16 +317,20 @@ def normalize_config(value: Any, *, strict: bool) -> dict[str, Any]:
             f"Websites for {name}",
             domains=True,
         )
+        rule_profile = normalize_profile(raw_rule.get("profile"), f"Browser profile for {name}")
         rules.append(
-            {
-                "name": name,
-                "browser": rule_browser,
-                "clients": clients,
-                "url": domains,
-            }
+            _with_profile(
+                {
+                    "name": name,
+                    "browser": rule_browser,
+                    "clients": clients,
+                    "url": domains,
+                },
+                rule_profile,
+            )
         )
 
-    return {"default": {"browser": browser}, "rules": rules}
+    return {"default": _with_profile({"browser": browser}, profile), "rules": rules}
 
 
 def parse_config(text: str) -> tuple[dict[str, Any], bool]:
@@ -383,6 +429,8 @@ def serialize_config(config: dict[str, Any]) -> str:
         "[default]",
         f"browser = {_toml_string(normalized['default']['browser'])}",
     ]
+    if normalized["default"].get("profile"):
+        lines.append(f"profile = {_toml_string(normalized['default']['profile'])}")
     for rule in normalized["rules"]:
         lines.extend(
             [
@@ -390,6 +438,12 @@ def serialize_config(config: dict[str, Any]) -> str:
                 "[[rules]]",
                 f"name = {_toml_string(rule['name'])}",
                 f"browser = {_toml_string(rule['browser'])}",
+            ]
+        )
+        if rule.get("profile"):
+            lines.append(f"profile = {_toml_string(rule['profile'])}")
+        lines.extend(
+            [
                 f"clients = {_toml_array(rule['clients'])}",
                 f"url = {_toml_array(rule['url'])}",
             ]
@@ -481,6 +535,73 @@ def _exec_command(exec_line: str) -> str:
     if index >= len(tokens) or tokens[index].startswith("%"):
         return ""
     return tokens[index]
+
+
+def supports_profiles(command: str) -> bool:
+    return Path(command).name.casefold() in CHROMIUM_USER_DATA_DIRS
+
+
+def chromium_user_data_dir(command: str, arguments: list[str]) -> Path | None:
+    """The directory holding a Chromium-family browser's profiles, if known."""
+    for index, argument in enumerate(arguments):
+        value = None
+        if argument.startswith("--user-data-dir="):
+            value = argument.partition("=")[2]
+        elif argument == "--user-data-dir" and index + 1 < len(arguments):
+            value = arguments[index + 1]
+        if value:
+            return Path(value).expanduser()
+    relative = CHROMIUM_USER_DATA_DIRS.get(Path(command).name.casefold())
+    if relative is None:
+        return None
+    return _xdg_home("XDG_CONFIG_HOME", ".config") / relative
+
+
+def _profile_sort_key(directory: str) -> tuple[int, int, str]:
+    if directory == "Default":
+        return (0, 0, "")
+    match = re.fullmatch(r"Profile (\d+)", directory)
+    if match:
+        return (1, int(match.group(1)), "")
+    return (2, 0, directory.casefold())
+
+
+def browser_profiles(command: str, exec_line: str = "") -> list[dict[str, str]]:
+    """Profiles a Chromium-family browser lists in its Local State file."""
+    if not supports_profiles(command):
+        return []
+    try:
+        arguments = shlex.split(exec_line)
+    except ValueError:
+        arguments = []
+    user_data_dir = chromium_user_data_dir(command, arguments)
+    if user_data_dir is None:
+        return []
+    try:
+        with (user_data_dir / "Local State").open("rb") as handle:
+            data = handle.read(MAX_LOCAL_STATE_BYTES + 1)
+        if len(data) > MAX_LOCAL_STATE_BYTES:
+            return []
+        state = json.loads(data)
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return []
+    cache = state.get("profile", {}).get("info_cache") if isinstance(state, dict) else None
+    if not isinstance(cache, dict):
+        return []
+
+    profiles: list[dict[str, str]] = []
+    for directory in sorted(cache, key=_profile_sort_key):
+        info = cache[directory]
+        try:
+            directory = normalize_profile(directory, "Profile")
+        except ChoosiumError:
+            continue
+        if not directory:
+            continue
+        name = info.get("name") if isinstance(info, dict) else ""
+        label = _safe_ui_text(name, 80) or directory
+        profiles.append({"value": directory, "label": label, "description": directory})
+    return profiles
 
 
 def _desktop_entry(path: Path, desktop_id: str, *, include_hidden: bool) -> dict[str, Any] | None:
@@ -941,6 +1062,9 @@ def build_status() -> dict[str, Any]:
     refresh_desktop_entry()
     config, source, legacy, revision = load_effective_config()
     browsers = discover_browsers()
+    for browser in browsers:
+        # Read only for the panel; link routing never needs the profile list.
+        browser["profiles"] = browser_profiles(browser["command"], browser["exec"])
     all_browsers = discover_browsers(include_hidden=True)
     projected = config_for_ui(config, browsers)
     handlers = current_web_handlers()
@@ -1156,6 +1280,7 @@ def choose_browser(config: dict[str, Any], url: str, client: str) -> dict[str, s
             if pattern.casefold() in client_key:
                 return {
                     "browser": rule["browser"],
+                    "profile": rule.get("profile", ""),
                     "rule": rule["name"],
                     "reason": "client",
                     "client": client,
@@ -1167,6 +1292,7 @@ def choose_browser(config: dict[str, Any], url: str, client: str) -> dict[str, s
             if host == pattern or host.endswith("." + pattern):
                 return {
                     "browser": rule["browser"],
+                    "profile": rule.get("profile", ""),
                     "rule": rule["name"],
                     "reason": "website",
                     "client": client,
@@ -1174,6 +1300,7 @@ def choose_browser(config: dict[str, Any], url: str, client: str) -> dict[str, s
                 }
     return {
         "browser": normalized["default"]["browser"],
+        "profile": normalized["default"].get("profile", ""),
         "rule": "",
         "reason": "default",
         "client": client,
@@ -1207,18 +1334,31 @@ def private_flag(command: str) -> str:
     return "--incognito"
 
 
-def _private_desktop_command(browser: dict[str, Any], url: str) -> list[str]:
-    # gtk-launch cannot add arguments, so a private launch runs the entry's
-    # Exec line directly with the browser's flag in front of the link.
+def launch_flags(command: str, *, profile: str = "", private: bool = False) -> list[str]:
+    flags = [f"{PROFILE_FLAG}={profile}"] if profile else []
+    if private:
+        flags.append(private_flag(command))
+    return flags
+
+
+def _is_profile_argument(argument: str) -> bool:
+    return argument.startswith(PROFILE_FLAG + "=")
+
+
+def _desktop_command(browser: dict[str, Any], url: str, flags: list[str]) -> list[str]:
+    # gtk-launch cannot add arguments, so a private or profile launch runs the
+    # entry's Exec line directly with the extra flags in front of the link.
     try:
         tokens = shlex.split(browser["exec"])
     except ValueError as error:
         raise ChoosiumError("browser-invalid", "The browser's launch command is not valid") from error
-    flag = private_flag(browser["command"])
-    links = [flag, url] if url else [flag]
+    replaces_profile = any(_is_profile_argument(flag) for flag in flags)
+    links = flags + ([url] if url else [])
     command: list[str] = []
     placed = False
     for token in tokens:
+        if replaces_profile and _is_profile_argument(token):
+            continue
         if token in {"%u", "%U", "%f", "%F"}:
             if not placed:
                 command.extend(links)
@@ -1301,15 +1441,26 @@ def focus_browser_window(classes: list[tuple[str, bool]]) -> bool:
     return False
 
 
-def launch_browser(identifier: str, url: str, *, private: bool = False) -> None:
+def _supported_profile(profile: str, executable: str) -> str:
+    # A profile on a browser without profile support is a hand-edit mistake.
+    # Opening the link without it beats losing the link.
+    if profile and not supports_profiles(executable):
+        _notify_error(f"{Path(executable).name} does not support profiles; opened without '{profile}'.")
+        return ""
+    return profile
+
+
+def launch_browser(identifier: str, url: str, *, private: bool = False, profile: str = "") -> None:
     browsers = discover_browsers(include_hidden=True)
     resolved = resolve_browser(identifier, browsers)
     if resolved:
         desktop_id = resolved["desktopId"]
         if desktop_id in LEGACY_DESKTOP_IDS:
             raise ChoosiumError("browser-loop", "The fallback browser points back to Choosium")
-        if private:
-            command = _private_desktop_command(resolved, url)
+        profile = _supported_profile(profile, resolved["command"])
+        if private or profile:
+            flags = launch_flags(resolved["command"], profile=profile, private=private)
+            command = _desktop_command(resolved, url, flags)
         else:
             gtk_launch = shutil.which("gtk-launch")
             if not gtk_launch:
@@ -1326,6 +1477,10 @@ def launch_browser(identifier: str, url: str, *, private: bool = False) -> None:
             raise ChoosiumError("browser-loop", "The fallback browser points back to Choosium")
         if not (os.path.isabs(command[0]) and os.access(command[0], os.X_OK)) and shutil.which(command[0]) is None:
             raise ChoosiumError("browser-unavailable", f"Browser command not found: {command[0]}")
+        profile = _supported_profile(profile, command[0])
+        if profile:
+            command = [argument for argument in command if not _is_profile_argument(argument)]
+            command.extend(launch_flags(command[0], profile=profile))
         if private and not PRIVATE_FLAGS.intersection(command):
             command.append(private_flag(command[0]))
         if url:
@@ -1608,7 +1763,7 @@ def main(argv: list[str] | None = None) -> int:
         try:
             config, _, _, _ = load_effective_config()
             route = choose_browser(config, url, detect_client())
-            launch_browser(route["browser"], url, private=private)
+            launch_browser(route["browser"], url, private=private, profile=route["profile"])
             return 0
         except ChoosiumError as error:
             print(f"choosium: {error}", file=sys.stderr)
