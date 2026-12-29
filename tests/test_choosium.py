@@ -1152,10 +1152,10 @@ class DesktopIntegrationTests(unittest.TestCase):
 
     def test_status_rewrites_an_outdated_generated_entry(self):
         helper = Path(choosium.__file__).resolve()
-        # An earlier version launched the helper through env from another plugin path.
+        # Earlier versions launched the helper through env.
         outdated = choosium.desktop_entry_content(helper).replace(
             f"Exec={choosium.desktop_exec_line(helper)}",
-            "Exec=/usr/bin/env python3 /old/plugin/scripts/choosium.py open %u",
+            f"Exec=/usr/bin/env python3 {helper} open %u",
         )
         self.assertNotEqual(outdated, choosium.desktop_entry_content(helper))
         with tempfile.TemporaryDirectory() as directory:
@@ -1172,7 +1172,12 @@ class DesktopIntegrationTests(unittest.TestCase):
     def test_status_keeps_a_customized_entry(self):
         helper = Path(choosium.__file__).resolve()
         generated = choosium.desktop_entry_content(helper)
+        exec_line = f"Exec={choosium.desktop_exec_line(helper)}"
         customized = [
+            generated.replace(exec_line, f"Exec=/usr/local/bin/my-wrapper {helper} open %u"),
+            generated.replace(exec_line, f"Exec=/usr/bin/env LANG=C {helper} open %u"),
+            generated.replace(exec_line, f"Exec=/usr/bin/env python3 -X dev {helper} open %u"),
+            generated.replace(exec_line, "Exec=/home/me/fork/choosium.py open %u"),
             generated.replace("Icon=web-browser", "Icon=my-router"),
             generated.replace("NoDisplay=true\n", "NoDisplay=true\nX-Note=mine\n"),
             generated.replace(f"Exec={choosium.desktop_exec_line(helper)}", "Exec=/usr/local/bin/my-router %u"),

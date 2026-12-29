@@ -851,16 +851,22 @@ def is_generated_desktop_entry(content: str, helper_path: Path) -> bool:
     """Whether an entry is one Choosium wrote, in this version or an earlier one.
 
     Versions differ only in the Exec line, so every other line must match and
-    Exec must still run a choosium.py helper's `open %u`. Anything else is a
-    user's own edit.
+    Exec must be exactly a line some version wrote for this helper. Anything
+    else, such as a wrapper, extra option, or another path, is a user's own edit.
     """
+    generated_exec = {
+        f"Exec={desktop_exec_line(helper_path)}",
+        f"Exec={_desktop_exec_argument(str(helper_path))} open %u",
+        f"Exec=/usr/bin/env python3 {_desktop_exec_argument(str(helper_path))} open %u",
+        f"Exec=/usr/bin/env python3 {helper_path} open %u",
+    }
     expected = desktop_entry_content(helper_path).split("\n")
     actual = content.split("\n")
     if len(actual) != len(expected):
         return False
     for wanted, found in zip(expected, actual):
         if wanted.startswith("Exec="):
-            if not (found.startswith("Exec=") and "choosium.py" in found and found.endswith(" open %u")):
+            if found not in generated_exec:
                 return False
         elif found != wanted:
             return False
