@@ -61,15 +61,20 @@ PREFERRED_DESKTOP_IDS = [
 
 SKIPPED_PARENT_PROCESSES = {
     "bash",
+    "dash",
     "dbus-daemon",
     "fish",
     "gio",
     "gio-launch-desktop",
-    "hyprland",
     "hyprchoosy",
+    "hyprland",
+    "ksh",
+    "omarchy-shell",
     "python",
     "python3",
+    "quickshell",
     "sh",
+    "start-hyprland",
     "systemd",
     "uwsm-app",
     "xdg-desktop-portal",
@@ -1233,6 +1238,15 @@ def _parent_process(pid: int) -> tuple[int, str] | None:
     return (parent, name) if parent > 0 else None
 
 
+def _is_skipped_process(name: str) -> bool:
+    # Compare whole names: `tsh` and `ssh` contain `sh` but are source apps.
+    # The kernel cuts process names to 15 characters.
+    lowered = name.casefold()
+    return lowered.startswith("python3.") or any(
+        lowered in {skipped, skipped[:15]} for skipped in SKIPPED_PARENT_PROCESSES
+    )
+
+
 def _script_name(pid: int) -> str:
     # The first non-option argument names a script only when it is an existing
     # file, which leaves out `-c` command strings, modules, and bare shells.
@@ -1273,7 +1287,7 @@ def detect_client() -> str:
         process = pid
         pid, name = parent
         lowered = name.casefold()
-        if lowered and not any(skipped in lowered for skipped in SKIPPED_PARENT_PROCESSES):
+        if lowered and not _is_skipped_process(name):
             add_candidate(name)
         # The helper itself runs as `python3 choosium.py`; that script is not a source app.
         if lowered in SCRIPT_INTERPRETERS and process != own_pid:

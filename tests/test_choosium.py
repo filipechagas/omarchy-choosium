@@ -960,6 +960,31 @@ class ClientDetectionTests(unittest.TestCase):
         self.assertEqual(route["browser"], "google-chrome.desktop")
         self.assertEqual(route["reason"], "client")
 
+    def test_a_client_whose_name_contains_a_skipped_name_is_kept(self):
+        ancestry = iter(
+            [(90, "python3"), (80, "xdg-open"), (70, "tsh"), (60, "bash"), (1, "systemd"), None]
+        )
+        with (
+            mock.patch.object(choosium.os, "getpid", return_value=100),
+            mock.patch.object(choosium, "_parent_process", side_effect=lambda _pid: next(ancestry)),
+            mock.patch.object(choosium, "active_hypr_class", return_value="Chromium"),
+            mock.patch.dict(os.environ, {"GIO_LAUNCHED_DESKTOP_FILE": ""}, clear=False),
+        ):
+            client = choosium.detect_client()
+
+        self.assertEqual(client, "tsh")
+
+    def test_launchers_and_interpreters_are_skipped_by_process_name(self):
+        for name in (
+            "sh", "dash", "ksh", "zsh", "python3.14", "Hyprland", "start-hyprland",
+            "quickshell", "omarchy-shell", "gio-launch-desk", "xdg-desktop-por",
+        ):
+            with self.subTest(name=name):
+                self.assertTrue(choosium._is_skipped_process(name))
+        for name in ("tsh", "ssh", "t3code", "foot"):
+            with self.subTest(name=name):
+                self.assertFalse(choosium._is_skipped_process(name))
+
     def test_skipped_process_names_are_ignored_as_script_names(self):
         ancestry = iter([(80, "python3"), (70, "sh"), (60, "foot"), (1, "systemd"), None])
         self.script_name.return_value = "xdg-open"
